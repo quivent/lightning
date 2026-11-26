@@ -72,3 +72,20 @@ done
 ```
 
 With packed projections enabled, all 24 candidate-slot argmax results again matched the independent eager reference across the four prefixes and two branch shapes. The maximum absolute difference over all scored vocabulary logits was 3.91e-05. [Packed projection implementation](project.cu) · [GPU results](receipts/packed-decoder.jsonl.gz)
+
+## Resident persistent generation
+
+The CUDA grid stays live from the first prompt token through the final greedy output. The 48 gated-delta layers evaluate three candidate states from the same committed state. Four banks hold the current state and its three candidate successors. Verification selects the bank for the next pass by index. The 16 full-attention layers write candidate KV rows at their causal positions and overwrite rejected positions on the next pass. The checkpoint's 498 packed matrices stay resident throughout the request.
+
+On GPU 3 of the RTX PRO 6000 Server Edition host, the first persistent implementation pooled **42.08 decode tokens/s** across 56 short prompts, against **26.16 for stock vLLM**. The slowest Lightning prompt measured 34.16 and the fastest 61.20 tok/s. **36 of 56** exceeded 40. Each request generated 120 tokens. Independent Transformers eager FP32 replay agreed on **6,720/6,720** generated IDs. This version uses Qwen-tokenized follower tables and history matches for its two proposals. [Timings and token IDs](receipts/persistent.jsonl.gz) · [Independent FP32 decisions](receipts/persistent-fp32.jsonl.gz)
+
+```sh
+L=cuda/qwen3.8-27b
+nvcc -O3 -arch=sm_120 -shared -Xcompiler=-fPIC "$L/turn.cu" -o "$Q/qwen-turn.so"
+python "$L/build_followers.py" "$Q/model" "$ULTRACHAT_TRAIN_SHARD" "$Q/qwen-followers"
+python "$L/runner.py" "$Q" --ids 248044 760 6511 --count 120
+python "$L/runner.py" "$Q" "$Q/persistent.jsonl"
+python "$L/verify.py" "$Q/model" "$Q/persistent.jsonl" "$Q/persistent-fp32.jsonl"
+```
+
+Use the first UltraChat training shard pinned in the Gemma follower recipe. The benchmark reads the original and additional Qwen prompt IDs from `baseline.jsonl` and `additional.jsonl`. The runner uses PyTorch for allocation, CUDA launch through the runtime and returning the results. All decoder operations execute inside the cooperative kernel. [Corpus instructions](../gemma4-31b/README.md#optional-31b-follower-bank)

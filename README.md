@@ -2,6 +2,8 @@
 
 Lightning runs Gemma 4 E2B and dense 31B text generation in one persistent CUDA kernel per request. Both use losslessly stored BF16 weights, FP32 computation and the Lithos score's three-slot guessing schedule.
 
+With Google's two-token assistant inside the same persistent launch, Gemma 4 31B pooled **51.96 decode tokens/s** on the 300 W Max-Q. All **112/112 short requests** cleared 40 across two rounds of 56 prompts. The slowest measured 40.03. All short and long outputs matched eager FP32. [Per-round results](cuda/gemma4-31b/RESULTS.md#two-learned-proposals-in-the-persistent-kernel)
+
 On one **RTX PRO 6000 Blackwell Max-Q**, Gemma 4 31B reached **34.51 decode tokens/s** against **19.00 for stock vLLM**, an **81.6% gain** across 18 short prompts and three repetitions. Including prompt processing, the rates were 31.38 and 18.99 tokens/s. vLLM delivered the first token sooner, averaging 57 ms against Lightning's 375 ms. [31B results and raw timings](cuda/gemma4-31b/RESULTS.md) · [31B implementation and rebuild](cuda/gemma4-31b/README.md)
 
 The wider single-round Gemma 31B comparison covers 56 distinct short prompts. Lightning pooled **37.49 decode tokens/s**, vLLM 19.07 and llama.cpp 19.13. All 7,200 generated token decisions across those prompts and four long-context cases matched eager FP32. [Expanded results](cuda/gemma4-31b/RESULTS.md#expanded-comparison-across-60-distinct-prompts)
@@ -36,4 +38,4 @@ The checks cover the 512-position window boundary, the full 2,048-position cache
 
 ## Qwen3.8-27B
 
-The upstream BF16 checkpoint reached **26.91 decode tokens/s** in stock vLLM on a 400 W RTX PRO 6000 Blackwell Server Edition. The expanded 56-prompt baseline measured 26.16 decode tokens/s. Lightning’s packed CUDA projections, convolution and gated-delta updates reproduced all 24 checked slot predictions from eager FP32 through the full 64-layer decoder. The lossless Qwen text pack occupies 37.60 GiB. End-to-end Lightning generation throughput is still unmeasured. [Setup, decoder layout and timings](cuda/qwen3.8-27b/README.md)
+The resident Qwen3.8-27B persistent kernel reached **42.08 decode tokens/s** against **26.16** for stock vLLM across 56 short prompts on a 400 W RTX PRO 6000 Server Edition. It matched **6,720/6,720** eager FP32 predictions. The lossless text pack occupies 37.60 GiB. [Implementation, reproduction and timings](cuda/qwen3.8-27b/README.md#resident-persistent-generation)

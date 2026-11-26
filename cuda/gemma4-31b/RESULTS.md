@@ -86,3 +86,17 @@ Both banks independently matched all 7,200 stored eager FP32 decisions across al
 Staging the three normalized activation vectors in 63 KiB of dynamic shared memory per block returned the same tokens and pass counts on the three development prompts. Pooled decode measured 30.80 tokens/s against 31.75 for the ordinary activation path. [Shared-memory trial](receipts/shared-activations.jsonl.gz)
 
 The packaged runner also reproduced all 120 FP32 output IDs on the first newly frozen prompt with guessing enabled and disabled. It issued 96 passes with 56 accepted positions when guessing was enabled and 152 passes when disabled. [Runner check](receipts/follower-runner.jsonl.gz)
+
+## Two learned proposals in the persistent kernel
+
+The 31B target now runs Google's four-layer assistant inside the same cooperative CUDA launch. After the target commits a verified branch, the assistant reads the last accepted hidden state, the next token embedding and the target's final sliding and global KV layers. It proposes two tokens in sequence. The target scores the known input and both proposals together. A disagreement discards the unverified suffix. Both models use their original BF16 weights and FP32 arithmetic.
+
+On the RTX PRO 6000 Max-Q, one warmup preceded two rounds of the 56 distinct short prompts. Each request generated 120 greedy tokens. The second round reversed prompt order. Four long-context checks ran between rounds. Decode throughput divides 119 tokens by the measured difference between the one-token and 120-token requests.
+
+| Short-prompt round | Pooled decode tok/s | Slowest prompt | Median prompt | Fastest prompt | Requests over 40 |
+|---|---:|---:|---:|---:|---:|
+| Forward order | 54.46 | 41.24 | 55.56 | 66.89 | 56/56 |
+| Reverse order | 49.68 | 40.03 | 50.07 | 58.05 | 56/56 |
+| Both rounds | **51.96** | **40.03** | **52.41** | **66.89** | **112/112** |
+
+Every generated ID matched the saved eager FP32 reference on both short rounds and all four long inputs. That covers 13,920 comparisons across 60 unique prompts. The lowest run cleared 40 by 0.03 tok/s, so these measurements establish coverage of this suite and leave little margin at its lower end. [Per-request timings and output IDs](receipts/assistant.jsonl.gz)

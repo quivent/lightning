@@ -135,6 +135,10 @@ __device__ inline unsigned long long device_time_ns() {
 }
 #endif
 
+#ifdef LIGHTNING_GEMMA_ASSISTANT
+#include "../gemma4-31b/assistant.cuh"
+#endif
+
 extern "C" __global__ __launch_bounds__(1024) void lithos_forward(
     const uint *input_ids, uint *output_ids,
     const T *w1,      // the small sizing vectors and the layers' own numbers, copied by the runner
@@ -154,7 +158,14 @@ extern "C" __global__ __launch_bounds__(1024) void lithos_forward(
     const uint *pairs, // followers of the last three and the last two tokens: places of (mark, follower,
                        // follower, unused)
 
-    const uint *policy) {
+    const uint *policy
+#ifdef LIGHTNING_GEMMA_ASSISTANT
+    , const T *draft_weights, const ulong *draft_offsets, float *draft_work
+#endif
+    ) {
+#ifdef LIGHTNING_GEMMA_ASSISTANT
+    __shared__ float draft_norm[1024], draft_scores[2048];
+#endif
     __shared__ float2 rotation[2][3][128];
     __shared__ float query_row[kKW], current_key[kKW], current_value[kKW];
 #ifdef LIGHTNING_GEMMA_31B
@@ -802,6 +813,9 @@ extern "C" __global__ __launch_bounds__(1024) void lithos_forward(
                     }
                 }
             }
+#ifdef LIGHTNING_GEMMA_ASSISTANT
+#include "../gemma4-31b/assistant_step.cuh"
+#endif
         pos = ctl[5];
         BAR;
     }

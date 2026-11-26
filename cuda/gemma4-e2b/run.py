@@ -147,6 +147,7 @@ class Gemma:
             u(guessing),
             self.pairs,
             self.policy,
+            *getattr(self, "extra_args", ()),
         )
         start, stop = cp.cuda.Event(), cp.cuda.Event()
         start.record()

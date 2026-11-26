@@ -48,6 +48,20 @@ def make_runner(args, backend):
         return llama
     from vllm import LLM, SamplingParams
 
+    spec = None
+    if backend == "vllm-ngram":
+        spec = {
+            "method": "ngram_gpu",
+            "num_speculative_tokens": 2,
+            "prompt_lookup_min": 1,
+            "prompt_lookup_max": 3,
+        }
+    elif backend == "vllm-mtp":
+        spec = {
+            "method": "mtp",
+            "model": str(args.assistant_dir.resolve()),
+            "num_speculative_tokens": 2,
+        }
     engine = LLM(
         model=str(args.data.resolve() / "google"),
         dtype="bfloat16",
@@ -55,15 +69,10 @@ def make_runner(args, backend):
         max_num_seqs=1,
         enable_prefix_caching=False,
         language_model_only=True,
-        speculative_config={
-            "method": "ngram_gpu",
-            "num_speculative_tokens": 2,
-            "prompt_lookup_min": 1,
-            "prompt_lookup_max": 3,
-        }
-        if backend == "vllm-ngram"
-        else None,
-        gpu_memory_utilization=0.45 if args.backend == "paired" else 0.8,
+        speculative_config=spec,
+        gpu_memory_utilization={"paired": 0.45, "vllm-mtp": 0.84}.get(
+            args.backend, 0.8
+        ),
         kv_cache_memory_bytes=(256 << 20) if args.backend == "paired" else None,
     )
 
@@ -90,7 +99,8 @@ def timed(generate, ids, count):
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument(
-        "backend", choices=["lithos", "llama.cpp", "vllm", "vllm-ngram", "paired"]
+        "backend",
+        choices=["lithos", "llama.cpp", "vllm", "vllm-ngram", "vllm-mtp", "paired"],
     )
     parser.add_argument("data", type=Path)
     parser.add_argument("output", type=Path)
@@ -112,7 +122,14 @@ if __name__ == "__main__":
         help="Use additional Gemma 31B Lightning follower tables",
     )
     parser.add_argument("--rounds", type=int, default=3)
+    parser.add_argument(
+        "--assistant-dir",
+        type=Path,
+        help="Local Hugging Face assistant directory for vllm-mtp",
+    )
     args = parser.parse_args()
+    if args.backend == "vllm-mtp" and not args.assistant_dir:
+        parser.error("vllm-mtp requires --assistant-dir")
     if args.followers and (
         args.model != "31b" or args.backend not in ("lithos", "paired")
     ):

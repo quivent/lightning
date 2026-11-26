@@ -119,3 +119,21 @@ python "$L/compare_kernels.py" "$D" "$D/kernel-followers.cubin" "$D/paired-follo
 ```
 
 To regenerate teacher continuations in the vLLM environment, run `python "$L/train_followers.py" "$D/google" "$D/teacher.jsonl.gz" --generate` and pass that file with `--continuations` to the builder.
+
+## In-kernel multi-token prediction
+
+Use the same lossless target pack, follower tables and launch geometry described above. Download the official 31B assistant and build the optional target. [Google's assistant checkpoint](https://huggingface.co/google/gemma-4-31B-it-assistant/tree/627c5ec1458b9086b841a91e0512fd31fd2fbbf1)
+
+```sh
+mkdir -p "$D/mtp-trial"
+hf download google/gemma-4-31B-it-assistant \
+  --revision 627c5ec1458b9086b841a91e0512fd31fd2fbbf1 --local-dir "$D/mtp-trial/hf"
+ln -s hf/model.safetensors "$D/mtp-trial/assistant.safetensors"
+nvcc -O3 -arch=sm_120 -DLIGHTNING_GEMMA_31B -DLIGHTNING_GEMMA_ASSISTANT \
+  -cubin "$Q/kernel.cu" -o "$D/kernel-assistant.cubin"
+ln -s ../kernel-assistant.cubin "$D/mtp-trial/assistant.cubin"
+python "$L/runner.py" "$D" 2 105 9731 107 --count 120 --assistant "$D/mtp-trial/assistant.safetensors"
+python "$L/measure_assistant.py" "$D" "$D/assistant-timing.jsonl" --rounds 2
+```
+
+The measurement helper uses the repository's fixed prompts and reference IDs, plus the four long inputs in `$D/context-sweep.json`. The assistant uses the verified KV prefix for both draft steps. The target owns the final token choice and commits its own KV values. [Implementation and results](RESULTS.md#two-learned-proposals-in-the-persistent-kernel)

@@ -94,11 +94,15 @@ if __name__ == "__main__":
     parser.add_argument(
         "--followers", type=Path, help="Use the 31B follower tables and overlay kernel"
     )
-    args = parser.parse_args()
-    print(
-        json.dumps(
-            Gemma31B(args.data.resolve(), followers=args.followers).run(
-                args.ids, args.count, not args.no_guess
-            )
-        )
+    parser.add_argument(
+        "--assistant",
+        type=Path,
+        help="Use Google's BF16 31B assistant safetensors checkpoint",
     )
+    args = parser.parse_args()
+    model = Gemma31B(args.data.resolve(), followers=args.followers)
+    if args.assistant:
+        from assistant import bind_assistant
+
+        bind_assistant(model, args.assistant, args.data / "kernel-assistant.cubin")
+    print(json.dumps(model.run(args.ids, args.count, not args.no_guess)))
