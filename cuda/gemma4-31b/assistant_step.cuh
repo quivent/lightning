@@ -2,9 +2,11 @@
 if (guessing && ctl[5] >= prompt_length && ctl[5] < turn_length) {
     MEET;
     uint draft_id = ctl[0], newpos = ctl[5];
-    uint source_slot = ctl[6] == 2 ? 3 : (ctl[6] ? cs : ctl[4]);
+    uint source_slot = ctl[6] >= 2 ? ctl[6] + 1 : (ctl[6] ? cs : ctl[4]);
     float *input = draft_work, *projected = input + 10752, *temp = projected + 16384, *query = temp + 16384;
-#ifdef LIGHTNING_THIRD_ASSISTANT
+#ifdef LIGHTNING_FOURTH_ASSISTANT
+    constexpr uint draft_steps = 4;
+#elif defined(LIGHTNING_THIRD_ASSISTANT)
     constexpr uint draft_steps = 3;
 #else
     constexpr uint draft_steps = 2;
@@ -127,24 +129,31 @@ if (guessing && ctl[5] >= prompt_length && ctl[5] < turn_length) {
             for (uint j = 1; j < G; ++j)
                 if (temp[j] > temp[b])
                     b = j;
-            ctl[step + 1] = __float_as_uint(temp[G + b]);
+            uint token = __float_as_uint(temp[G + b]);
+            if (step == 3)
+                fourth_proposal = token;
+            else
+                ctl[step + 1] = token;
             ctl[7] = 2;
         }
         BAR;
-        draft_id = ctl[step + 1];
+        draft_id = step == 3 ? fourth_proposal : ctl[step + 1];
     }
-#if defined(LIGHTNING_FOUR_SLOT) && !defined(LIGHTNING_THIRD_ASSISTANT)
-    // Extend the two assistant proposals with the strongest matching suffix or table follower.
-    if (!tid && newpos + 3 < turn_length) {
-        HI[newpos + 1] = ctl[1];
-        HI[newpos + 2] = ctl[2];
-        uint token = next4[4u * ctl[2]];
+#if (defined(LIGHTNING_FOUR_SLOT) && !defined(LIGHTNING_THIRD_ASSISTANT)) ||                                 \
+    (defined(LIGHTNING_FIFTH_SLOT) && !defined(LIGHTNING_FOURTH_ASSISTANT))
+    // Extend the learned sequence using the strongest matching suffix or table follower.
+    const uint end = newpos + draft_steps;
+    if (!tid && end + 1 < turn_length) {
+        for (uint i = 1; i <= draft_steps; ++i)
+            HI[newpos + i] = ctl[i];
+        const uint last_token = ctl[draft_steps];
+        uint token = next4[4u * last_token];
         bool found = false;
         for (uint len = 3; len >= 1 && !found; --len) {
-            for (int start = int(newpos + 2) - int(len); start >= 0; --start) {
+            for (int start = int(end) - int(len); start >= 0; --start) {
                 bool match = true;
                 for (uint j = 0; j < len; ++j)
-                    match &= HI[start + j] == HI[newpos + 3 - len + j];
+                    match &= HI[start + j] == HI[end + 1 - len + j];
                 if (match) {
                     token = HI[start + len];
                     found = true;
@@ -152,7 +161,7 @@ if (guessing && ctl[5] >= prompt_length && ctl[5] < turn_length) {
                 }
             }
             if (!found && len >= 2) {
-                uint a = HI[newpos + 3 - len], b = HI[newpos + 4 - len], c = ctl[2];
+                uint a = HI[end + 1 - len], b = HI[end + 2 - len], c = last_token;
                 uint hash = a * 0x9E3779B1u ^ b * 0x85EBCA6Bu;
                 uint tag = a * 0x165667B1u + b * 0xD3A2646Cu + len;
                 if (len == 3) {
@@ -171,7 +180,10 @@ if (guessing && ctl[5] >= prompt_length && ctl[5] < turn_length) {
                 }
             }
         }
-        ctl[3] = token;
+        if (P == 5)
+            fourth_proposal = token;
+        else
+            ctl[3] = token;
     }
     BAR;
 #endif

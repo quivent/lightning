@@ -22,6 +22,11 @@ def main():
         help="Use the compressed-tensors target and the assistant in data/assistant",
     )
     parser.add_argument("--extra-proposal", choices=["history", "assistant"])
+    parser.add_argument(
+        "--fourth-proposal",
+        choices=["history", "assistant"],
+        help="Extend a three-assistant chain with one more proposal",
+    )
     args = parser.parse_args()
     paths = {
         "ref": TRIAL / "reference.json",
@@ -34,6 +39,7 @@ def main():
         args.data.resolve(),
         nvfp4=args.nvfp4,
         extra_proposal=args.extra_proposal,
+        fourth_proposal=args.fourth_proposal,
         assistant=(args.data / "assistant/model.safetensors") if args.nvfp4 else None,
     )
 

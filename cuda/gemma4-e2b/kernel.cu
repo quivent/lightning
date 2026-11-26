@@ -9,18 +9,28 @@ using T = __nv_bfloat16;
 #if defined(LIGHTNING_THIRD_ASSISTANT) && !defined(LIGHTNING_FOUR_SLOT)
 #error "The third assistant proposal requires four verifier slots"
 #endif
+#if defined(LIGHTNING_FIFTH_SLOT) && (!defined(LIGHTNING_FOUR_SLOT) || !defined(LIGHTNING_THIRD_ASSISTANT))
+#error "The fifth verifier position extends a three-assistant linear chain"
+#endif
+#if defined(LIGHTNING_FOURTH_ASSISTANT) && !defined(LIGHTNING_FIFTH_SLOT)
+#error "Four assistant proposals require five verifier positions"
+#endif
 #ifdef LIGHTNING_FOUR_SLOT
 #if !defined(LIGHTNING_GEMMA_31B) || !defined(LIGHTNING_GEMMA_NVFP4) || !defined(LIGHTNING_GEMMA_ASSISTANT)
 #error "Four verifier slots require the Gemma 31B NVFP4 target and assistant"
 #endif
+#ifdef LIGHTNING_FIFTH_SLOT
+constexpr uint P = 5;
+#else
 constexpr uint P = 4;
+#endif
 #else
 constexpr uint P = 3;
 #endif
 constexpr uint kNS = P; // slots the places are laid out for
 // where a slot stands, counted from the true position: a guessed slot one on; the following slot (cs, when
 // there is one this pass) two on, behind slot 1's guess
-#define OFF(p) (P == 4 ? (p) : ((p) == 0u ? 0u : ((p) == cs ? 2u : 1u)))
+#define OFF(p) (P >= 4 ? (p) : ((p) == 0u ? 0u : ((p) == cs ? 2u : 1u)))
 
 #ifdef LIGHTNING_GEMMA_31B
 constexpr uint kLayers = 60u, kW = 5376u, kVocab = 262144u, kWindow = 1024u, kQH = 32u;
@@ -181,12 +191,30 @@ extern "C" __global__ __launch_bounds__(1024) void lithos_forward(
 #endif
     ) {
 #ifdef LIGHTNING_GEMMA_ASSISTANT
-    __shared__ float draft_norm[1024], draft_scores[2048];
+    __shared__ float draft_norm[1024];
+#ifndef LIGHTNING_FIFTH_SLOT
+    __shared__ float draft_scores[2048];
+#endif
 #endif
     __shared__ float2 rotation[2][P][128];
     __shared__ float query_row[kKW], current_key[kKW], current_value[kKW];
 #ifdef LIGHTNING_GEMMA_31B
+#ifdef LIGHTNING_FIFTH_SLOT
+    // These three phases are disjoint. Sharing their storage fits the five-position
+    // verifier in a resident block without moving attention rows to global memory.
+    __shared__ union {
+        struct {
+            float key[P][kKW], value[P][kKW];
+        } kv;
+        float partial[32 * 16 * P];
+        float scores[2048];
+    } phase;
+    auto &candidate_key = phase.kv.key;
+    auto &candidate_value = phase.kv.value;
+    auto &draft_scores = phase.scores;
+#else
     __shared__ float candidate_key[P][kKW], candidate_value[P][kKW];
+#endif
 #endif
     __shared__ float red[P * kSG];
     __shared__ uint redi[P * kSG];
@@ -194,6 +222,7 @@ extern "C" __global__ __launch_bounds__(1024) void lithos_forward(
     __shared__ uint ctl[12]; // 0..3 the slots' tokens, 4 which guess was right, 5 the new position, 6 whether
                              // the following slot was right too, 7 which slot follows (0: none)
 
+    uint &fourth_proposal = ctl[11];
     const uint tid = threadIdx.x, lane = tid % 32, sg = tid / 32;
     const uint g = blockIdx.x, G = groups;
     const uint s = g * kSG + sg, S = G * kSG;
@@ -214,7 +243,11 @@ extern "C" __global__ __launch_bounds__(1024) void lithos_forward(
 #ifdef LIGHTNING_GEMMA_NVFP4
 #ifdef LIGHTNING_FOUR_SLOT
     // Draft attention and target tensor-core reductions occupy different phases.
+#ifdef LIGHTNING_FIFTH_SLOT
+    float *nv_partial = phase.partial;
+#else
     float *nv_partial = draft_scores;
+#endif
 #else
     __shared__ float nv_partial[32 * 16 * 3];
 #endif
@@ -237,9 +270,12 @@ extern "C" __global__ __launch_bounds__(1024) void lithos_forward(
         ctl[3] = 0u;
         ctl[7] = 0u;
         ctl[8] = 0u;
-        if (P == 4) {
+        if (P >= 4) {
             ctl[7] = 2;
-            for (uint p=1;p<P;++p) ctl[p] = p<prompt_length ? input_ids[p] : next4[4u*ctl[p-1]];
+            for (uint p = 1; p < 4; ++p)
+                ctl[p] = p < prompt_length ? input_ids[p] : next4[4u * ctl[p - 1]];
+            if (P == 5)
+                fourth_proposal = prompt_length > 4 ? input_ids[4] : next4[4u * ctl[3]];
         } else if (prompt_length > 2u) {
             ctl[P - 1u] = input_ids[2];
             ctl[7] = P - 1u;
@@ -248,18 +284,19 @@ extern "C" __global__ __launch_bounds__(1024) void lithos_forward(
     BAR;
 
     while (pos < turn_length) {
-        uint tk[4] = {ctl[0], ctl[1], ctl[2], ctl[3]};
+        uint tk[5] = {ctl[0], ctl[1], ctl[2], ctl[3], P == 5 ? fourth_proposal : 0u};
         const uint cs = ctl[7]; // the slot that follows slot 1 this pass, or 0
 
         // All layers reuse two rotary schedules for the verifier positions.
-        if (g < P * kQH && tid < 2 * P * 128u) {
-            const uint i = tid % 128, d = tid / 128 % P, kind = tid / (P * 128);
-            const uint hw = kind ? 512u : 256u;
-            const float inv = 1.0f / powf(kind ? 1000000.0f : 10000.0f, (float)(2u * i) / (float)hw);
-            float sn, c;
-            sincosf((pos + d) * inv, &sn, &c);
-            rotation[kind][d][i] = make_float2(sn, c);
-        }
+        if (g < P * kQH)
+            for (uint entry = tid; entry < 2 * P * 128; entry += kThreads) {
+                const uint i = entry % 128, d = entry / 128 % P, kind = entry / (P * 128);
+                const uint hw = kind ? 512u : 256u;
+                const float inv = 1.0f / powf(kind ? 1000000.0f : 10000.0f, (float)(2u * i) / (float)hw);
+                float sn, c;
+                sincosf((pos + d) * inv, &sn, &c);
+                rotation[kind][d][i] = make_float2(sn, c);
+            }
         // # → ⊚   each slot's token row, unpacked from the packed output table
 #ifdef LIGHTNING_GEMMA_NVFP4
         for (uint p = g; p < P; p += G)
@@ -496,7 +533,7 @@ extern "C" __global__ __launch_bounds__(1024) void lithos_forward(
                     for (uint t = first + sg; t <= last; t += kSG) {
                         uint base = (src * kMaxPos + t) * kCacheWidth + head_offset + lane;
 #ifdef LIGHTNING_GEMMA_NVFP4
-                        const uint slot = P == 4 ? t - pos : (t == last ? p : 1u);
+                        const uint slot = P >= 4 ? t - pos : (t == last ? p : 1u);
                         const float *key_row = t < pos ? reinterpret_cast<float *>(kplane + base) :
                                                t == pos ? current_key + lane : candidate_key[slot] + lane;
                         const float *value_row = t < pos ? reinterpret_cast<float *>(vplane + base) :
@@ -689,8 +726,8 @@ extern "C" __global__ __launch_bounds__(1024) void lithos_forward(
 #else
             size_to(B, oH, oX, w1 + glb[4], red, tid, lane, sg);
 #endif
-            float best[4] = {-INFINITY, -INFINITY, -INFINITY, -INFINITY};
-            uint bi[4] = {0u, 0u, 0u, 0u};
+            float best[5] = {-INFINITY, -INFINITY, -INFINITY, -INFINITY, -INFINITY};
+            uint bi[5] = {0u, 0u, 0u, 0u};
             FOR_ROWS(r, kVocab) {
 #ifdef LIGHTNING_GEMMA_NVFP4
                 auto v = nvfp4::head(embedding, r, scratch + oH, lane);
@@ -729,7 +766,7 @@ extern "C" __global__ __launch_bounds__(1024) void lithos_forward(
 
         // △ # ←  every bundle works out the same answers and the same next step for itself
         if (tid == 0) {
-            uint ans[4] = {0u, 0u, 0u, 0u};
+            uint ans[5] = {0u, 0u, 0u, 0u};
             for (uint p = 0; need_logits && p < P; p++) {
                 float bv = __uint_as_float(ex[EBEST + p * (2u * G)]);
                 uint bb = ex[EBEST + p * (2u * G) + G];
@@ -758,7 +795,7 @@ extern "C" __global__ __launch_bounds__(1024) void lithos_forward(
             }
             uint right = 0u, chain = 0u;
             if (guessing != 0u && pos + 1u < turn_length)
-                for (uint p = 1; p < (P == 4 ? 2u : P); p++)
+                for (uint p = 1; p < (P >= 4 ? 2u : P); p++)
                     if (right == 0u && p != cs && tk[p] == next)
                         right = p;
             uint newpos = pos + 1u;
@@ -780,12 +817,13 @@ extern "C" __global__ __launch_bounds__(1024) void lithos_forward(
                     newpos = pos + 3u;
                     chain = 1u;
                     HI[pos + 3u] = next;
-                    if (P==4 && newpos<turn_length && tk[3]==next) {
-                        if (!g) output_ids[newpos]=ans[3];
+                    for (uint p = 3; p < P && newpos < turn_length && tk[p] == next; ++p) {
+                        if (!g)
+                            output_ids[newpos] = ans[p];
                         ++newpos;
-                        next = newpos<prompt_length ? input_ids[newpos] : ans[3];
+                        next = newpos < prompt_length ? input_ids[newpos] : ans[p];
                         HI[newpos]=next;
-                        chain=2;
+                        ++chain;
                     }
                 }
             }
@@ -920,9 +958,11 @@ extern "C" __global__ __launch_bounds__(1024) void lithos_forward(
                 ctl[2] = fol;
                 ncs = 2u;
             }
-            if (P==4) {
+            if (P >= 4) {
                 ctl[2]=fol;
                 ctl[3]=newpos+3<prompt_length ? input_ids[newpos+3] : next4[4u*fol];
+                if (P == 5)
+                    fourth_proposal = newpos + 4 < prompt_length ? input_ids[newpos + 4] : next4[4u * ctl[3]];
                 ncs=2;
             }
             ctl[8] = (right == 0u) ? ((cs == 0u) ? 2u : 1u) : 0u;

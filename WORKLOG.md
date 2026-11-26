@@ -90,3 +90,7 @@ Gave each normalized vector one packed representation shared by its consumers, h
 ### Residual ownership by verifier position
 
 Assigned each position's residual updates and normalization to one CUDA block, published the resulting vectors to their consumers, and tested eviction policies for streamed target weights. On the same 56-prompt suite, three assistant calls reached 185.73 decode tok/s against vLLM at 195.32. Two assistant calls plus history reached 178.01, and two assistant calls alone reached 159.37. All three matched every previous token and acceptance count. [Measured schedules](cuda/gemma4-31b/RESULTS.md#one-residual-vector-per-verifier-position)
+
+### Fifth verifier position
+
+Extended the linear chain to four proposed tokens with three or four Google assistant calls. All five primary and speculative positions fit in one FP4 target pass. With the fourth guess supplied by history Lightning reached 192.10 decode tok/s on the 56-prompt suite, with exactly the three learned calls used by the 195.32 tok/s vLLM baseline. A fourth learned proposal reached 194.72. [Timings, pass counts and reproduction](cuda/gemma4-31b/RESULTS.md#five-verifier-positions)

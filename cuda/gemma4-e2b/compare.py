@@ -27,6 +27,7 @@ def make_runner(args, backend):
                 if args.nvfp4
                 else None,
                 extra_proposal=args.extra_proposal,
+                fourth_proposal=args.fourth_proposal,
             )
             return model.run
         else:
@@ -68,7 +69,9 @@ def make_runner(args, backend):
         spec = {
             "method": "mtp",
             "model": str(args.assistant_dir.resolve()),
-            "num_speculative_tokens": 3 if args.extra_proposal == "assistant" else 2,
+            "num_speculative_tokens": 2
+            + int(args.extra_proposal == "assistant")
+            + int(args.fourth_proposal == "assistant"),
         }
     engine = LLM(
         model=str(args.data.resolve() / "google"),
@@ -143,7 +146,19 @@ if __name__ == "__main__":
         choices=["history", "assistant"],
         help="Verify a fourth slot from history or one more assistant call",
     )
+    parser.add_argument(
+        "--fourth-proposal",
+        choices=["history", "assistant"],
+        help="Extend a three-assistant chain with one more proposal",
+    )
     args = parser.parse_args()
+    if args.fourth_proposal and (
+        args.extra_proposal != "assistant"
+        or (args.backend == "vllm-mtp" and args.fourth_proposal != "assistant")
+    ):
+        parser.error(
+            "A fourth proposal requires three assistant proposals first, and vLLM supports a learned fourth proposal"
+        )
     if args.extra_proposal and not (
         args.nvfp4
         or (args.backend == "vllm-mtp" and args.extra_proposal == "assistant")

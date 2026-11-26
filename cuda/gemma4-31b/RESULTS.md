@@ -199,3 +199,17 @@ Every resident block previously maintained a copy of every position’s residual
 All three configurations reproduced every token ID and every pass count from the preceding 56-prompt runs. With three assistant calls in both engines, Lightning was 4.9% below vLLM’s 195.32 decode tok/s. At two assistant calls each, Lightning with an additional history candidate was 6.6% above vLLM’s 166.99. This latter comparison gives Lightning one extra verification position. [Two-assistant results](receipts/nvfp4-residual-default.jsonl.gz) · [Two assistant plus history](receipts/nvfp4-residual-history.jsonl.gz) · [Three-assistant results](receipts/nvfp4-residual-assistant.jsonl.gz)
 
 In an eight-prompt interleaved screen, one owner per position raised pooled decode from 170.96 to 187.66 tok/s. Four and sixteen copies yielded 187.61 and 187.29. In a second interleaved screen the L1 eviction hint raised the single-owner schedule from 187.91 to 190.17. Fusing the gate and up projections and replacing the existing barriers with cooperative-grid synchronization each failed to improve its paired baseline. [Interleaved runs and token IDs](receipts/nvfp4-residual-schedules.jsonl.gz) · [Projection reference checks](receipts/nvfp4-residual-projections.jsonl.gz)
+
+The three-assistant residual-owner run also passed an independent single-position replay on all 56 prompts and both KV boundaries, plus all 36 short-response termination checks across the three schedules. The four-prompt average fell from 18.46 to 16.67 ms per pass at 152 passes. The attention-output and down phases measured 1.35 and 2.69 ms. The vocabulary-head phase rose from 1.82 to 2.53 ms. [Replay](receipts/nvfp4-residual-verify.jsonl.gz) · [Response lengths](receipts/nvfp4-residual-tails.jsonl.gz) · [Device timers](receipts/nvfp4-residual-phases.jsonl.gz) · [As-run schedule sources](receipts/nvfp4-residual-sources.tar.gz)
+
+## Five verifier positions
+
+The same FP4 matrix instruction can score a fifth position from a fourth proposal. The first three proposals come from Google's assistant. The fourth can come from the history/follower lookup or another assistant call. To fit the extra position, the persistent block reuses shared memory across three disjoint operations: target projection reduction, candidate KV attention, and the assistant's attention scores.
+
+| Lightning proposal sources | Decode tok/s | Full-turn tok/s | Mean first token (ms) | Target passes including prefill |
+|---|---:|---:|---:|---:|
+| Assistant ×3 | 185.73 | 163.21 | 94.52 | 2,589 |
+| Assistant ×3, then history | 192.10 | 171.72 | 79.33 | 2,335 |
+| Assistant ×4 | 194.72 | 173.78 | 79.40 | 2,231 |
+
+Both five-position schedules reproduced all 6,720 saved Lightning target-only IDs. At three learned proposals per engine, Lightning with an additional history candidate measured 192.10 decode tok/s against vLLM's 195.32, and 171.72 full-turn tok/s against 167.07. [History run](receipts/nvfp4-five-history.jsonl.gz) · [Four learned proposals](receipts/nvfp4-five-assistant.jsonl.gz) · [Projection checks](receipts/nvfp4-five-projections.jsonl.gz) · [Interleaved trials](receipts/nvfp4-depth-schedules.jsonl.gz)

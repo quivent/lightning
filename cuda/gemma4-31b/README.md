@@ -194,3 +194,30 @@ In the vLLM environment, run the three-proposal baseline against the same files.
 python "$Q/compare.py" vllm-mtp "$D" "$D/vllm-three.jsonl" --model 31b --rounds 1 \
   --assistant-dir "$D/assistant" --extra-proposal assistant "${suite[@]}"
 ```
+
+### Fifth verifier position
+
+To extend the three-assistant chain, add a fourth proposal from either the history/follower lookup or Google's assistant. The target checks all four proposals in the same pass. The two cubins use the same checkpoints and prompt suite as the four-slot build.
+
+```bash
+for fourth in history assistant; do
+  flags=(-DLIGHTNING_FOUR_SLOT -DLIGHTNING_THIRD_ASSISTANT -DLIGHTNING_FIFTH_SLOT)
+  if [[ $fourth == assistant ]]; then flags+=(-DLIGHTNING_FOURTH_ASSISTANT); fi
+  nvcc -O3 -arch=sm_120a -DLIGHTNING_GEMMA_31B -DLIGHTNING_GEMMA_ASSISTANT \
+    -DLIGHTNING_GEMMA_NVFP4 -DLIGHTNING_SKIP_PROMPT_HEAD "${flags[@]}" \
+    -cubin "$Q/kernel.cu" -o "$D/nvfp4-tiled-assistant-$fourth.cubin"
+  python "$Q/compare.py" lithos "$D" "$D/five-$fourth.jsonl" --model 31b --rounds 1 \
+    --assistant-dir "$D/assistant" --nvfp4 "$D/google/model.safetensors" \
+    --extra-proposal assistant --fourth-proposal "$fourth" "${suite[@]}"
+  python "$L/check.py" "$D" "$D/five-$fourth.jsonl" --nvfp4 "$D/google/model.safetensors" \
+    --extra-proposal assistant --fourth-proposal "$fourth" "${suite[@]}"
+done
+python "$L/check_nvfp4.py" "$D/google/model.safetensors" --slots 5
+```
+
+Use the vLLM environment for the four-assistant comparison.
+
+```bash
+python "$Q/compare.py" vllm-mtp "$D" "$D/vllm-four.jsonl" --model 31b --rounds 1 \
+  --assistant-dir "$D/assistant" --extra-proposal assistant --fourth-proposal assistant "${suite[@]}"
+```

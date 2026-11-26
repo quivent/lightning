@@ -134,7 +134,7 @@ def check(model, kernel, slots, producer):
 if __name__ == "__main__":
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument("model", type=Path)
-    p.add_argument("--slots", type=int, choices=(3, 4), default=3)
+    p.add_argument("--slots", type=int, choices=(3, 4, 5), default=3)
     args = p.parse_args()
     here = Path(__file__).resolve().parent
     with tempfile.TemporaryDirectory() as directory:

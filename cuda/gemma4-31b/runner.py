@@ -22,6 +22,7 @@ class Gemma31B(E2B):
         nvfp4=None,
         assistant=None,
         extra_proposal=None,
+        fourth_proposal=None,
     ):
         if extra_proposal not in (None, "history", "assistant") or (
             extra_proposal and nvfp4 is None
@@ -29,7 +30,16 @@ class Gemma31B(E2B):
             raise ValueError(
                 "Extra proposals require an NVFP4 target and a supported proposer"
             )
-        self.slots = 4 if extra_proposal else 3
+        if fourth_proposal is not None and (
+            extra_proposal != "assistant"
+            or fourth_proposal not in ("history", "assistant")
+        ):
+            raise ValueError(
+                "A fourth proposal requires three assistant proposals first"
+            )
+        self.slots = (
+            3 + int(extra_proposal is not None) + int(fourth_proposal is not None)
+        )
         device = cp.cuda.Device().attributes
         if not device["CooperativeLaunch"]:
             raise RuntimeError("Requires cooperative launch")
@@ -46,7 +56,9 @@ class Gemma31B(E2B):
                     "NVFP4 requires the assistant and the standard follower tables"
                 )
             kernel_name = (
-                f"nvfp4-tiled-{extra_proposal}.cubin"
+                "nvfp4-tiled-"
+                + "-".join(p for p in (extra_proposal, fourth_proposal) if p)
+                + ".cubin"
                 if extra_proposal
                 else "nvfp4-tiled.cubin"
             )
@@ -145,6 +157,11 @@ if __name__ == "__main__":
         help="Compressed-tensors NVFP4 checkpoint, used with --assistant",
     )
     parser.add_argument("--extra-proposal", choices=["history", "assistant"])
+    parser.add_argument(
+        "--fourth-proposal",
+        choices=["history", "assistant"],
+        help="Extend a three-assistant chain with one more proposal",
+    )
     args = parser.parse_args()
     model = Gemma31B(
         args.data.resolve(),
@@ -152,5 +169,6 @@ if __name__ == "__main__":
         nvfp4=args.nvfp4,
         assistant=args.assistant,
         extra_proposal=args.extra_proposal,
+        fourth_proposal=args.fourth_proposal,
     )
     print(json.dumps(model.run(args.ids, args.count, not args.no_guess)))

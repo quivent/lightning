@@ -123,11 +123,11 @@ __device__ void project(const Matrix &m, uint rows, uint columns, float *output,
                          : "+f"(c0), "+f"(c1), "+f"(c2), "+f"(c3)
                          : "r"(w.x), "r"(w.y), "r"(w.z), "r"(w.w), "r"(x[0]), "r"(x[4]), "r"(ws), "r"(xs));
         }
-        if (q <= 1) {
+        if (2 * q < P) {
             const uint i = (warp * 16 + lane / 4) * P + 2 * q;
             partial[i] = c0;
             partial[i + 8 * P] = c2;
-            if (!q || P == 4) {
+            if (2 * q + 1 < P) {
                 partial[i + 1] = c1;
                 partial[i + 8 * P + 1] = c3;
             }
