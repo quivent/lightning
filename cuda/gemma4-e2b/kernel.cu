@@ -378,7 +378,11 @@ extern "C" __global__ __launch_bounds__(1024) void lithos_forward(
 #endif
         for (uint layer = 0; layer < kLayers; layer++) {
             const ulong *lr = lay + layer * kLayRow;
+#if defined(LIGHTNING_GEMMA_31B) && defined(LIGHTNING_FIXED_31B_GEOMETRY)
+            const uint kind = layer % 6 == 5, hw = kind ? 512 : 256, mid = 21504, src = layer;
+#else
             const uint kind = (uint)lr[0], hw = (uint)lr[1], mid = (uint)lr[2], src = (uint)lr[3];
+#endif
             const bool own = (src == layer);
             const uint qd = kQH * hw;
 #ifdef LIGHTNING_GEMMA_31B

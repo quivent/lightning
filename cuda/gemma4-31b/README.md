@@ -92,3 +92,5 @@ python "$L/compare_kernels.py" "$D" "$D/skip-prompt-head.cubin" "$D/context-pair
 ```
 
 The runner loads the weights once and switches between the baseline and candidate kernels. It reverses their order across prompts and repetitions. Both the one-token and 120-token runs must match the recorded FP32 reference.
+
+The 300 W Max-Q follow-up additionally compiled the fixed 31B layer dimensions into the kernel. Add `-DLIGHTNING_FIXED_31B_GEOMETRY` to the candidate build above to reproduce that variant. The packer verifies the dimensions and layer types against the checkpoint before runtime.
