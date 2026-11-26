@@ -8,7 +8,7 @@ from pathlib import Path
 
 import cupy as cp
 import numpy as np
-from nvfp4 import DESCRIPTOR
+from nvfp4 import DESCRIPTOR, tile_matrix
 
 HARNESS = """
 #include <cuda_bf16.h>
@@ -90,7 +90,7 @@ def check(model, kernel):
             @ dequant_w.reshape(n, k).astype(np.float64).T
             * alpha
         )
-        w, s = cp.asarray(packed), cp.asarray(ws)
+        w, s = tile_matrix(packed, ws)
         meta = np.array([(w.data.ptr, s.data.ptr, ig, alpha)], dtype=DESCRIPTOR)
         out = cp.empty((3, n), cp.float32)
         kernel(

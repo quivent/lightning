@@ -1,0 +1,15 @@
+{
+  "target": {
+    "repo": "RedHatAI/gemma-4-31B-it-NVFP4",
+    "revision": "5df75ccad9b74546f5be758a2a68acc2e16bbc9b",
+    "sha256": "86c72c2d50fefa9c4bf0cee932575a4637c29c846102ba655ea0221f5bb150ac",
+    "bytes": 23265401144
+  },
+  "assistant": {
+    "repo": "google/gemma-4-31B-it-assistant",
+    "revision": "627c5ec1458b9086b841a91e0512fd31fd2fbbf1",
+    "sha256": "9f80df6099fa1fd7db71220ec9ee864d5ecff769878697dd5763e4285b15a1da",
+    "bytes": 939042560
+  },
+  "embedding_and_head_sha256": "1053f051b1b894bb5f80eb52cdd434b8028aaad27c3006fcfdec48ac8c46d98d"
+}

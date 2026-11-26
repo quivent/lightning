@@ -46,20 +46,19 @@ __device__ void project(const Matrix &m, const float *input, uint input_stride, 
     }
     __syncthreads();
     for (uint tile = blockIdx.x; tile < rows / 16; tile += gridDim.x) {
-        const uint rr = 16 * tile + lane / 4, p = lane / 4, q = lane % 4;
+        const uint p = lane / 4, q = lane % 4;
         float c0 = 0, c1 = 0, c2 = 0, c3 = 0;
         for (uint k = warp; k < columns / 64; k += 32) {
-            const uint *w = m.weights + (ulong)rr * (columns / 8) + 8 * k + q;
-            const uint *w8 = w + 8 * (columns / 8);
+            const ulong fragment = (ulong)tile * (columns / 64) + k;
+            const uint4 w = reinterpret_cast<const uint4 *>(m.weights)[fragment * 32 + lane];
             const uint *x = act + (p % 3) * words_per_input + 8 * k + q;
-            uint ws = m.scales[(ulong)(rr + 8 * (lane & 1)) * (columns / 64) + k];
+            uint ws = m.scales[fragment * 16 + p * 2 + (lane & 1)];
             uint xs = reinterpret_cast<uint *>(sf)[(p % 3) * (max_columns / 64) + k];
             asm volatile("mma.sync.aligned.kind::mxf4nvf4.block_scale.scale_vec::4X.m16n8k64.row.col.f32."
                          "e2m1.e2m1.f32.ue4m3 "
                          "{%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3}, {%10}, {0,0}, {%11}, {0,0};"
                          : "+f"(c0), "+f"(c1), "+f"(c2), "+f"(c3)
-                         : "r"(w[0]), "r"(w8[0]), "r"(w[4]), "r"(w8[4]), "r"(x[0]), "r"(x[4]), "r"(ws),
-                           "r"(xs));
+                         : "r"(w.x), "r"(w.y), "r"(w.z), "r"(w.w), "r"(x[0]), "r"(x[4]), "r"(ws), "r"(xs));
         }
         if (q <= 1) {
             const uint i = (warp * 16 + lane / 4) * 3 + 2 * q;

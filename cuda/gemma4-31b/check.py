@@ -29,13 +29,11 @@ def main():
         **{p.stem: p for p in args.include_prompts},
     }
     examples = {k: json.loads(p.read_text()) for k, p in paths.items()}
-    model = Gemma31B(args.data.resolve(), nvfp4=args.nvfp4)
-    if args.nvfp4:
-        from assistant import bind_assistant
-
-        bind_assistant(
-            model, args.data / "assistant/model.safetensors", args.data / "nvfp4.cubin"
-        )
+    model = Gemma31B(
+        args.data.resolve(),
+        nvfp4=args.nvfp4,
+        assistant=(args.data / "assistant/model.safetensors") if args.nvfp4 else None,
+    )
 
     def check(name, index, ids, full):
         plain = model.run(ids, len(full["tokens"]), guessing=False)

@@ -145,3 +145,26 @@ python "$Q/compare.py" vllm-mtp "$D" "$D/vllm-assistant.jsonl" --model 31b \
   --assistant-dir "$D/mtp-trial/hf" --rounds 1 --include-prompts "$Q/receipts/holdout.json" \
   --include-prompts "$Q/receipts/confirmation.json" --include-prompts "$L/receipts/extended.json"
 ```
+
+## NVFP4 target with Google’s assistant on RTX 5090
+
+Use the single-file compressed-tensors checkpoint `RedHatAI/gemma-4-31B-it-NVFP4` at revision `5df75ccad9b74546f5be758a2a68acc2e16bbc9b` and the Google BF16 assistant at revision `627c5ec1458b9086b841a91e0512fd31fd2fbbf1`. The 410 attention and MLP matrices use packed E2M1 values, E4M3 block scales and calibrated global scales. The embedding and vocabulary head share identical BF16 weights. The text tensors used by Lightning total 17.97 GiB before assistant weights, KV cache, and work buffers.
+
+The persistent SM120a kernel rounds projection inputs to BF16, quantizes groups of 16 to NVFP4 at runtime, and issues native block-scaled 16×8×64 tensor-core instructions for all three slots. The launch keeps Lightning’s FP32 residuals, reductions, KV, and assistant arithmetic. Both engines use the maximum global scale across each fused Q/K/V and gate/up group, matching vLLM 0.34.0’s compressed-tensors handling. Some of these checkpoint scales differ within a fused group. The loader rearranges the packed weight bytes and block scales into warp order without requantizing them. [CUDA projections](nvfp4.cuh) · [Checkpoint loader](nvfp4.py) · [Throughput results](RESULTS.md#nvfp4-with-the-two-token-assistant-on-rtx-5090)
+
+Set `D` to a fresh run directory containing the existing Gemma `guess/` tables. Select GPU 0 by its physical UUID with `CUDA_VISIBLE_DEVICES`. Use the CuPy environment for Lightning and the vLLM environment for vLLM. Compile from the repository root with a CUDA toolkit supporting SM120a.
+
+```sh
+Q=cuda/gemma4-e2b
+L=cuda/gemma4-31b
+hf download RedHatAI/gemma-4-31B-it-NVFP4 --revision 5df75ccad9b74546f5be758a2a68acc2e16bbc9b --local-dir "$D/google"
+hf download google/gemma-4-31B-it-assistant --revision 627c5ec1458b9086b841a91e0512fd31fd2fbbf1 --local-dir "$D/assistant"
+nvcc -O3 -arch=sm_120a -DLIGHTNING_GEMMA_31B -DLIGHTNING_GEMMA_ASSISTANT \
+  -DLIGHTNING_GEMMA_NVFP4 -DLIGHTNING_SKIP_PROMPT_HEAD -cubin "$Q/kernel.cu" -o "$D/nvfp4-tiled.cubin"
+python "$L/check_nvfp4.py" "$D/google/model.safetensors"
+suite=(--include-prompts "$Q/receipts/holdout.json" --include-prompts "$Q/receipts/confirmation.json" --include-prompts "$L/receipts/extended.json")
+python "$Q/compare.py" vllm-mtp "$D" "$D/vllm.jsonl" --model 31b --assistant-dir "$D/assistant" --rounds 1 "${suite[@]}"
+python "$Q/compare.py" lithos "$D" "$D/lightning.jsonl" --model 31b --assistant-dir "$D/assistant" \
+  --nvfp4 "$D/google/model.safetensors" --rounds 1 "${suite[@]}"
+python "$L/check.py" "$D" "$D/lightning.jsonl" --nvfp4 "$D/google/model.safetensors" "${suite[@]}"
+```

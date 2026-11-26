@@ -102,3 +102,18 @@ On the RTX PRO 6000 Max-Q, one warmup preceded two rounds of the 56 distinct sho
 Every generated ID matched the saved eager FP32 reference on both short rounds and all four long inputs. That covers 13,920 comparisons across 60 unique prompts. The lowest run cleared 40 by 0.03 tok/s, so these measurements establish coverage of this suite and leave little margin at its lower end. [Per-request timings and output IDs](receipts/assistant.jsonl.gz)
 
 On the same 56 prompt IDs and Max-Q GPU, vLLM 0.34.0 with the same Google assistant and two speculative tokens measured **46.76 pooled decode tok/s** in one forward-order round. Its slowest prompt measured 37.87 and 50/56 exceeded 40. Lightning's matched forward-order round measured 54.46 tok/s, a 16.5% gain. The engines ran in separate sessions. Allowing a fourth verifier slot and a third learned proposal in a six-prompt development trial gave 60.06 versus 55.14 tok/s for three slots. The 112-request consistency measurements above use three slots. [vLLM assistant timings](receipts/vllm-assistant.jsonl.gz) · [Four-slot development timings](receipts/four-assistant-dev.jsonl.gz)
+
+## NVFP4 with the two-token assistant on RTX 5090
+
+Both engines ran Gemma 4 31B on physical GPU 0 of the same RTX 5090 host with the same Red Hat NVFP4 target, Google BF16 assistant, two draft tokens, 56 pretokenized prompts, and 120 greedy outputs per request. Each ran one warm, unbatched round. Pooled decode throughput uses 119 output intervals and subtracts a separate same-prompt one-token run. The final column is mean wall time for that one-token run. [Checkpoint, kernel and reproduction](README.md#nvfp4-target-with-googles-assistant-on-rtx-5090)
+
+| Engine and weight layout | Decode tok/s | Full-turn tok/s | Min–max decode tok/s | First token, ms |
+|---|---:|---:|---:|---:|
+| Lightning, warp-ordered FP4 tiles | 135.05 | 115.25 | 105.14–156.09 | 160.1 |
+| vLLM 0.34.0, FlashInfer CUTLASS NVFP4 | 166.99 | 146.92 | 129.06–190.92 | 104.1 |
+
+vLLM delivered 23.7% higher pooled decode throughput. Lightning verified all three target slots with native block-scaled FP4 tensor-core instructions. Four sampled projection shapes agreed with independent NumPy dequantization and FP64 dots within 2.7×10⁻⁸ relative L2 error across 768 output values. [Lightning timings](receipts/nvfp4-assistant.jsonl.gz) · [vLLM timings](receipts/nvfp4-vllm.jsonl.gz) · [Projection checks](receipts/nvfp4-projections.jsonl) · [Verified checkpoint hashes](receipts/nvfp4-checkpoints.json)
+
+Earlier development runs measured 118.76 tok/s with checkpoint row order and 132.58 with contiguous warp reads, an 11.6% increase with identical tokens and pass counts on all 56 prompts. Greedy replay caught a difference between speculative and ordinary attention in that earlier kernel. It added provisional KV rows to warp zero’s softmax sum, which changed the order of addition relative to the single-position target. The final kernel assigns both provisional and committed KV rows to the warp dictated by their absolute sequence position and window start, preserving the reduction order. [Row-order development timings](receipts/nvfp4-row-major.jsonl.gz) · [Tiled development timings](receipts/nvfp4-tiled.jsonl.gz)
+
+Across the two engines, the first generated token matched on 54/56 prompts and the entire 120-token sequence matched on 3/56. The median common prefix was 11.5 generated tokens. Lightning uses FP32 KV and residual arithmetic. vLLM used its BF16 model dtype with automatic KV selection and CUDA graphs. The free-running throughputs include each engine’s realized draft acceptance on its own generated text.

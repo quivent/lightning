@@ -20,16 +20,13 @@ def make_runner(args, backend):
             from runner import Gemma31B
 
             model = Gemma31B(
-                args.data.resolve(), followers=args.followers, nvfp4=args.nvfp4
+                args.data.resolve(),
+                followers=args.followers,
+                nvfp4=args.nvfp4,
+                assistant=(args.assistant_dir / "model.safetensors")
+                if args.nvfp4
+                else None,
             )
-            if args.nvfp4:
-                from assistant import bind_assistant
-
-                bind_assistant(
-                    model,
-                    args.assistant_dir / "model.safetensors",
-                    args.data / "nvfp4.cubin",
-                )
             return model.run
         else:
             model = Gemma(args.data.resolve())

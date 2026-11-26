@@ -1,4 +1,4 @@
-"""Single-launch, three-slot Gemma 4 31B runner with losslessly packed BF16 weights."""
+"""Single-launch, three-slot Gemma 4 31B runner for BF16 and NVFP4 text weights."""
 
 import argparse
 import json
@@ -14,7 +14,7 @@ from run import Gemma as E2B
 
 
 class Gemma31B(E2B):
-    def __init__(self, data, groups=None, followers=None, nvfp4=None):
+    def __init__(self, data, groups=None, followers=None, nvfp4=None, assistant=None):
         device = cp.cuda.Device().attributes
         if not device["CooperativeLaunch"]:
             raise RuntimeError("Requires cooperative launch")
@@ -26,7 +26,11 @@ class Gemma31B(E2B):
             "kernel-followers.cubin" if followers is not None else "kernel.cubin"
         )
         if nvfp4 is not None:
-            kernel_name = "nvfp4.cubin"
+            if assistant is None or followers is not None:
+                raise ValueError(
+                    "NVFP4 requires the assistant and the standard follower tables"
+                )
+            kernel_name = "nvfp4-tiled.cubin"
         self.kernel = cp.RawModule(
             path=str(data / kernel_name), enable_cooperative_groups=True
         ).get_function("lithos_forward")
@@ -54,6 +58,12 @@ class Gemma31B(E2B):
             self.groups * 3 * (2 * 5376 + 32 * 512) + 2 * 60 * 3 * 4096, cp.float32
         )
         self.history = cp.empty(self.groups * (MAX_POS + 8), cp.uint32)
+
+        if assistant is not None:
+            from assistant import bind_assistant
+
+            cubin = kernel_name if nvfp4 is not None else "kernel-assistant.cubin"
+            bind_assistant(self, assistant, data / cubin)
 
     def bind_lossless(self, data):
         packed = data / "pack"
@@ -109,10 +119,16 @@ if __name__ == "__main__":
         type=Path,
         help="Use Google's BF16 31B assistant safetensors checkpoint",
     )
+    parser.add_argument(
+        "--nvfp4",
+        type=Path,
+        help="Compressed-tensors NVFP4 checkpoint, used with --assistant",
+    )
     args = parser.parse_args()
-    model = Gemma31B(args.data.resolve(), followers=args.followers)
-    if args.assistant:
-        from assistant import bind_assistant
-
-        bind_assistant(model, args.assistant, args.data / "kernel-assistant.cubin")
+    model = Gemma31B(
+        args.data.resolve(),
+        followers=args.followers,
+        nvfp4=args.nvfp4,
+        assistant=args.assistant,
+    )
     print(json.dumps(model.run(args.ids, args.count, not args.no_guess)))

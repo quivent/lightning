@@ -336,13 +336,16 @@ extern "C" __global__ __launch_bounds__(1024) void lithos_forward(
             // Q, and K and V where this layer has its own
 #ifdef LIGHTNING_GEMMA_NVFP4
             auto project = [&](uint role, uint rows, uint cols, const float *in, uint step,
-                               uint out_offset=0, bool mult=false, uint mirror=0) {
-                auto *out=reinterpret_cast<float*>(ex+(meets&1u)*kHalf)+out_offset;
-                nvfp4::project(matrices[layer*17+role],in,step,rows,cols,out,EXS,nv_inputs,nv_partial,mult,mirror);
+                               uint out_offset = 0, bool mult = false, uint mirror = 0) {
+                auto *out = reinterpret_cast<float *>(ex + (meets & 1u) * kHalf) + out_offset;
+                nvfp4::project(matrices[layer * 17 + role], in, step, rows, cols, out, EXS, nv_inputs,
+                               nv_partial, mult, mirror);
             };
-            project(1,qd,kW,B+oH,kSlot);
-            project(3,kv_heads*hw,kW,B+oH,kSlot,key_offset,false,kind?value_offset-key_offset:0);
-            if (!kind) project(5,kv_heads*hw,kW,B+oH,kSlot,value_offset);
+            project(1, qd, kW, B + oH, kSlot);
+            project(3, kv_heads * hw, kW, B + oH, kSlot, key_offset, false,
+                    kind ? value_offset - key_offset : 0);
+            if (!kind)
+                project(5, kv_heads * hw, kW, B + oH, kSlot, value_offset);
 #else
             FOR_ROWS(r, qd) {
                 Scores v = DOTT(1, r, oH, kW);
@@ -450,12 +453,29 @@ extern "C" __global__ __launch_bounds__(1024) void lithos_forward(
                         qv[m] = query_row[lane + 32u * m];
                         acc[m] = 0.0f;
                     }
-                    for (uint t = t0 + sg; t <= pos; t += kSG) {
+#ifdef LIGHTNING_GEMMA_NVFP4
+                    // Preserve the single-position reduction order even when a KV row is provisional.
+                    const uint first = oldest, last = pos + OFF(p);
+#else
+                    const uint first = t0, last = pos;
+#endif
+                    for (uint t = first + sg; t <= last; t += kSG) {
                         uint base = (src * kMaxPos + t) * kCacheWidth + head_offset + lane;
+#ifdef LIGHTNING_GEMMA_NVFP4
+                        const uint slot = t == last ? p : 1u;
+                        const float *key_row = t < pos ? reinterpret_cast<float *>(kplane + base) :
+                                               t == pos ? current_key + lane : candidate_key[slot] + lane;
+                        const float *value_row = t < pos ? reinterpret_cast<float *>(vplane + base) :
+                                                 t == pos ? current_value + lane : candidate_value[slot] + lane;
+#endif
                         float dd = 0.0f;
                         for (uint m = 0; m < per; m++) {
+#ifdef LIGHTNING_GEMMA_NVFP4
+                            float kk = key_row[32u * m];
+#else
                             float kk = (own && t == pos) ? current_key[lane + 32u * m]
                                                          : __uint_as_float(kplane[base + 32u * m]);
+#endif
                             dd += qv[m] * kk;
                         }
                         const float score = warp_sum(dd);
@@ -466,11 +486,16 @@ extern "C" __global__ __launch_bounds__(1024) void lithos_forward(
                         l = l * corr + pr;
                         mx = m_new;
                         for (uint m = 0; m < per; m++) {
+#ifdef LIGHTNING_GEMMA_NVFP4
+                            float vv = value_row[32u * m];
+#else
                             float vv = (own && t == pos) ? current_value[lane + 32u * m]
                                                          : __uint_as_float(vplane[base + 32u * m]);
+#endif
                             acc[m] = acc[m] * corr + pr * vv;
                         }
                     }
+#ifndef LIGHTNING_GEMMA_NVFP4
                     // A chained guess attends to its parent before attending to itself.
                     if (sg == 0u && p != 0u)
                         for (uint via = (p == cs ? 1u : p); via <= p; ++via) {
@@ -492,6 +517,7 @@ extern "C" __global__ __launch_bounds__(1024) void lithos_forward(
                                 acc[m] = acc[m] * corr + pr * via_value[32u * m];
                             mx = m_new;
                         }
+#endif
                     // Rescale the warp-local softmax sums to a common maximum,
                     // then assign each output dimension to one thread for the join.
                     if (lane == 0)
@@ -529,7 +555,7 @@ extern "C" __global__ __launch_bounds__(1024) void lithos_forward(
 
             // ·  ** Σ √ ⅟ *  ++
 #ifdef LIGHTNING_GEMMA_NVFP4
-            project(6,kW,qd,LAST_ROWS,EXS);
+            project(6, kW, qd, LAST_ROWS, EXS);
 #else
             FOR_ROWS(r, kW) {
                 Scores v = DOTT(6, r, oA, qd);
@@ -544,8 +570,8 @@ extern "C" __global__ __launch_bounds__(1024) void lithos_forward(
             // ** Σ √ ⅟ *  · · ⊚
             size_to(B, oH, oX, TAB(8), red, tid, lane, sg);
 #ifdef LIGHTNING_GEMMA_NVFP4
-            project(9,mid,kW,B+oH,kSlot);
-            project(10,mid,kW,B+oH,kSlot,0,true);
+            project(9, mid, kW, B + oH, kSlot);
+            project(10, mid, kW, B + oH, kSlot, 0, true);
 #else
             FOR_ROWS(r, mid) {
                 const PackedRow tables[] = {ROW(layer * 17u + 9, r, kW), ROW(layer * 17u + 10, r, kW)};
@@ -561,7 +587,7 @@ extern "C" __global__ __launch_bounds__(1024) void lithos_forward(
 
             // ·  ** Σ √ ⅟ *  ++
 #ifdef LIGHTNING_GEMMA_NVFP4
-            project(11,kW,mid,LAST_ROWS,EXS);
+            project(11, kW, mid, LAST_ROWS, EXS);
 #else
             FOR_ROWS(r, kW) {
                 Scores v = DOTT(11, r, oACT, mid);
@@ -610,7 +636,7 @@ extern "C" __global__ __launch_bounds__(1024) void lithos_forward(
             uint bi[4] = {0u, 0u, 0u, 0u};
             FOR_ROWS(r, kVocab) {
 #ifdef LIGHTNING_GEMMA_NVFP4
-                Scores v = nvfp4::head(embedding,r,B+oH,lane);
+                Scores v = nvfp4::head(embedding, r, B + oH, lane);
 #else
                 Scores v = DOTS(kEmbeddingTable, r, oH, kW);
 #endif

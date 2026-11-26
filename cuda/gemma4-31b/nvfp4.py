@@ -12,7 +12,26 @@ DESCRIPTOR = np.dtype(
 )
 
 
+def tile_matrix(packed, scales):
+    """Arrange each 16x64 MMA tile in warp lane and register order."""
+    rows, half_columns = packed.shape
+    k_tiles = half_columns // 32
+    w = cp.asarray(packed).view(cp.uint32).reshape(rows // 16, 2, 8, k_tiles, 2, 4)
+    sf = cp.asarray(scales).view(cp.uint32).reshape(rows // 16, 2, 8, k_tiles)
+    return cp.ascontiguousarray(w.transpose(0, 3, 2, 5, 4, 1)), cp.ascontiguousarray(
+        sf.transpose(0, 3, 2, 1)
+    )
+
+
 def bind_nvfp4(model, checkpoint):
+    config = json.loads((checkpoint.parent / "config.json").read_text())
+    text = config["text_config"]
+    if not text.get("tie_word_embeddings") or text["layer_types"] != [
+        "full_attention" if i % 6 == 5 else "sliding_attention" for i in range(60)
+    ]:
+        raise ValueError(
+            "Expected tied embeddings and the Gemma 31B attention schedule"
+        )
     with checkpoint.open("rb") as f:
         size = int.from_bytes(f.read(8), "little")
         header = json.loads(f.read(size))
@@ -81,10 +100,12 @@ def bind_nvfp4(model, checkpoint):
             r, c = shapes[role]
             base = key.removesuffix("weight")
             desc = matrices[layer * 17 + role]
-            desc["weights"] = device(tensor(base + "weight_packed", "U8", (r, c // 2)))
-            desc["scales"] = device(
-                tensor(base + "weight_scale", "F8_E4M3", (r, c // 16))
+            packed, block_scales = tile_matrix(
+                tensor(base + "weight_packed", "U8", (r, c // 2)),
+                tensor(base + "weight_scale", "F8_E4M3", (r, c // 16)),
             )
+            desc["weights"] = device(packed)
+            desc["scales"] = device(block_scales)
             scales[role] = [
                 float(tensor(base + s, "F32", (1,))[0])
                 for s in ("input_global_scale", "weight_global_scale")
