@@ -15,3 +15,5 @@
 - Prepared each query, key and value in the attention block that consumes it. Reused the rotary coefficients for the whole pass and removed one grid-wide wait per layer. With the same model and follower tables this reached 354.20 decode and 325.34 full-turn tok/s. The original 18 prompts matched Metal and guessing-off CUDA on every output ID.
 - Also tried raw BF16 projections, wider grids, striped packed loads and shared-memory attention partials. The selected schedule preserves the original packed weights and FP32 residual normalization.
 - Froze six additional prompts after selecting the kernel. Checked the new path against the previous checkpoint and guessing-off execution on those prompts and across the 512-position sliding window. [Measurements and receipts](cuda/gemma4-e2b/RESULTS.md)
+
+- Alternating with stock vLLM on C1:00.0 produced 358.16 versus 253.25 decode tok/s. On six held-out prompts the rates were 377.20 and 253.59. All 54 standalone llama.cpp outputs on the original suite matched Lightning. Alternating the two CUDA checkpoints on E1:00.0 measured 356.71 versus 289.32 tok/s on identical trajectories.

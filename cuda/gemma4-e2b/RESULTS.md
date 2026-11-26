@@ -6,6 +6,21 @@ On a second RTX 5090 (PCI C1:00.0), Lightning reached **354.20 estimated decode 
 
 All 2,160 output IDs matched both the November 25 Metal outputs and guessing-off CUDA. The follower policy accepted 960 extra positions, including known prompt positions, across 1,597 passes. Six additional prompts matched the previous CUDA kernel and guessing-off execution, as did a 508-token input continued across the sliding window. A seven-block test exercised multiple attention jobs per block. [Original suite checks](receipts/attention-correctness.jsonl.gz) · [Additional checks and input IDs](receipts/attention-extra-checks.jsonl.gz)
 
+Alternating Lightning and stock vLLM on C1:00.0 gave the following pooled rates. Both models stayed resident, and the first engine alternated across prompts and rounds. [Paired requests and IDs](receipts/attention-vllm.jsonl.gz)
+
+| Engine | Estimated decode tok/s | Full-turn tok/s | Mean first token, ms |
+|---|---:|---:|---:|
+| Lightning | 358.16 | 328.79 | 32.71 |
+| Stock vLLM BF16 | 253.25 | 241.83 | 26.33 |
+
+Lightning led all 18 per-prompt averages on both throughput measures. Its pooled gains were 41.4% for decode and 36.0% for full turns. Each engine followed its own greedy trajectory. Six of the 18 complete outputs matched between engines.
+
+A separate alternating comparison on the RTX 5090 at PCI E1:00.0 measured **356.71 versus 289.32** decode tok/s for the new schedule and the first CUDA checkpoint respectively. Both kernels used the same resident weights and produced identical tokens. This isolates the schedule change on a single card. [Paired CUDA checkpoints](receipts/attention-checkpoint.jsonl.gz)
+
+On six prompts frozen after kernel selection, Lightning measured **377.20** decode and **334.75** full-turn tok/s, against **253.59** and **242.34** for paired stock vLLM. Mean times to first token were 42.99 and 25.92 ms respectively. All six prompt averages favored Lightning for both throughput measures. Three complete greedy outputs matched vLLM. [Held-out prompts](receipts/holdout.json) · [Paired measurements](receipts/attention-holdout.jsonl.gz)
+
+On C1:00.0, standalone llama.cpp measured **229.21** decode and **225.13** full-turn tok/s on the original suite. It averaged 13.83 ms through the first token. The 120 output IDs agreed with Lightning on all 54 requests. [llama.cpp measurements](receipts/attention-llama.jsonl.gz)
+
 ## First CUDA checkpoint
 
 [target evidence] Linux, one RTX 5090 at PCI 81:00.0, CUDA 13.2. Gemma 4 E2B text, one request at a time, 18 saved prompts, 7–48 input tokens, exactly 120 generated tokens, three repetitions. These prompts also served in development. No trained draft model was used. Build commands, model revisions and timing definitions are in the [rebuild instructions](README.md).

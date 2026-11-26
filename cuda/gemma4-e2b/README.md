@@ -57,6 +57,8 @@ uv pip install --python "$D/vllm-env/bin/python" vllm==0.34.0 cupy-cuda13x==14.2
 CUDA_VISIBLE_DEVICES=0 OMP_NUM_THREADS=4 "$D/vllm-env/bin/python" "$lane/compare.py" vllm "$D" "$D/results-vllm.jsonl"
 CUDA_VISIBLE_DEVICES=0 OMP_NUM_THREADS=4 "$D/vllm-env/bin/python" "$lane/compare.py" vllm-ngram "$D" "$D/results-vllm-ngram.jsonl"
 CUDA_VISIBLE_DEVICES=0 OMP_NUM_THREADS=4 "$D/vllm-env/bin/python" "$lane/compare.py" paired "$D" "$D/results-paired.jsonl"
+CUDA_VISIBLE_DEVICES=0 OMP_NUM_THREADS=4 "$D/vllm-env/bin/python" "$lane/compare.py" paired "$D" "$D/results-holdout.jsonl" \
+  --prompts "$lane/receipts/holdout.json"
 ```
 
 vLLM uses Google's BF16 checkpoint in text-only mode with CUDA graphs, a 2,048-token context, batch size one and prefix caching disabled. SHA-256, dtype and shape agreed for every one of the 540 corresponding MLX and Google text tensors. Google supplies another 60 tensors for K/V roles that Gemma reuses. The GPU n-gram configuration proposes up to two tokens from matches of one to three prior tokens. The paired mode alternates stock vLLM and Lithos per prompt and reverses the order each round. It reserves 256 MiB for vLLM's KV cache so both engines can stay loaded.
