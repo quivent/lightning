@@ -70,3 +70,5 @@ for prompt in 0 3 7 15; do
     --pack "$Q/pack" --prompt "$prompt"
 done
 ```
+
+With packed projections enabled, all 24 candidate-slot argmax results again matched the independent eager reference across the four prefixes and two branch shapes. The maximum absolute difference over all scored vocabulary logits was 3.91e-05. [Packed projection implementation](project.cu) · [GPU results](receipts/packed-decoder.jsonl.gz)

@@ -84,3 +84,5 @@ A four-slot CUDA tree with a third candidate reduced pass count further, from 27
 Both banks independently matched all 7,200 stored eager FP32 decisions across all 60 prompts in the alternating trial, including inputs of 128, 512, 1,024 and 1,928 tokens. A 20,000-sample paired bootstrap over the 56 short prompts gave a 95% interval of 1.017–1.046× for the decode throughput ratio. This describes prompt variation within the measured session. [Paired timings, token IDs and FP32 checks](receipts/paired-followers.jsonl.gz)
 
 Staging the three normalized activation vectors in 63 KiB of dynamic shared memory per block returned the same tokens and pass counts on the three development prompts. Pooled decode measured 30.80 tokens/s against 31.75 for the ordinary activation path. [Shared-memory trial](receipts/shared-activations.jsonl.gz)
+
+The packaged runner also reproduced all 120 FP32 output IDs on the first newly frozen prompt with guessing enabled and disabled. It issued 96 passes with 56 accepted positions when guessing was enabled and 152 passes when disabled. [Runner check](receipts/follower-runner.jsonl.gz)

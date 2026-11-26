@@ -164,16 +164,16 @@ def main():
             torch.testing.assert_close(committed, packed_target, atol=2e-5, rtol=1e-4)
             print(
                 json.dumps(
-                    dict(
-                        chain=chain,
-                        accepted_slot=slot,
-                        convolution_max_abs=conv_error,
-                        output_max_abs=(outputs[slot] - target[slot])
+                    {
+                        "chain": chain,
+                        "accepted_slot": slot,
+                        "convolution_max_abs": conv_error,
+                        "output_max_abs": (outputs[slot] - target[slot])
                         .abs()
                         .max()
                         .item(),
-                        state_max_abs=(committed - packed_target).abs().max().item(),
-                    )
+                        "state_max_abs": (committed - packed_target).abs().max().item(),
+                    }
                 )
             )
         torch.testing.assert_close(base, initial[0].transpose(-1, -2), atol=0, rtol=0)

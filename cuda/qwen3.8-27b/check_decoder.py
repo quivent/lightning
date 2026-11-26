@@ -3,6 +3,7 @@
 import argparse
 import ctypes
 import json
+from contextlib import nullcontext
 from pathlib import Path
 
 import torch
@@ -11,8 +12,8 @@ from safetensors import safe_open
 from transformers import AutoConfig
 from transformers.models.qwen3_5.modeling_qwen3_5 import (
     Qwen3_5DecoderLayer,
-    Qwen3_5TextRotaryEmbedding,
     Qwen3_5RMSNorm,
+    Qwen3_5TextRotaryEmbedding,
     l2norm,
     torch_recurrent_gated_delta_rule,
 )
@@ -100,6 +101,9 @@ def main():
     parser.add_argument(
         "--prompt", type=int, default=0, help="Benchmark prompt row to use"
     )
+    parser.add_argument(
+        "--pack", type=Path, help="Use packed CUDA projections for every candidate slot"
+    )
     args = parser.parse_args()
     torch.set_float32_matmul_precision("highest")
     torch.backends.cudnn.allow_tf32 = False
@@ -110,6 +114,11 @@ def main():
     lib.convolve_slots.argtypes = [ptr] * 3 + [integer, ptr, ptr]
     lib.evaluate_slots.argtypes = [ptr] * 6 + [integer, ptr, ptr, ptr]
     stream = torch.cuda.current_stream().cuda_stream
+    packed = None
+    if args.pack:
+        from projections import PackedProjections
+
+        packed = PackedProjections(args.pack, lib)
     index = json.loads((args.model / "model.safetensors.index.json").read_text())[
         "weight_map"
     ]
@@ -144,12 +153,13 @@ def main():
             assign=True,
         )
         layer.eval()
-        for chain in branch:
-            branch[chain] = (
-                gated(layer, branch[chain], lib, stream, chain)
-                if kind == "linear_attention"
-                else attention(layer, branch[chain], rotary, chain)
-            )
+        with packed.layer(layer, prefix) if packed else nullcontext():
+            for chain, hidden in branch.items():
+                branch[chain] = (
+                    gated(layer, hidden, lib, stream, chain)
+                    if kind == "linear_attention"
+                    else attention(layer, hidden, rotary, chain)
+                )
         for path in paths:
             if kind == "linear_attention":
                 refs[path] = layer(refs[path][None], position_embeddings=None)[0]
@@ -159,26 +169,30 @@ def main():
     norm = Qwen3_5RMSNorm(config.hidden_size, eps=config.rms_norm_eps).to("cuda")
     norm.weight.copy_(load(language + "norm.weight"))
     head = load("lm_head.weight")
+    output_head = (
+        packed.load("lm_head.weight") if packed else lambda x: F.linear(x, head)
+    )
     for chain, states in branch.items():
         expected = refs[paths[0]].clone()
         if not chain:
             expected[-1] = refs[paths[1]][-1]
-        logits = F.linear(norm(states[-3:]), head)
+        logits = output_head(norm(states[-3:]))
         gold = F.linear(norm(expected[-3:]), head)
         got, wanted = logits.argmax(-1).tolist(), gold.argmax(-1).tolist()
         if got != wanted or not torch.isfinite(logits).all():
             raise ValueError(f"Logit mismatch for chain={chain}: {got} vs {wanted}")
         print(
             json.dumps(
-                dict(
-                    prompt=args.prompt,
-                    chain=chain,
-                    input_ids=ids,
-                    layers=len(config.layer_types),
-                    argmax=got,
-                    eager_argmax=wanted,
-                    max_logit_error=(logits - gold).abs().amax(-1).tolist(),
-                )
+                {
+                    "packed": bool(packed),
+                    "prompt": args.prompt,
+                    "chain": chain,
+                    "input_ids": ids,
+                    "layers": len(config.layer_types),
+                    "argmax": got,
+                    "eager_argmax": wanted,
+                    "max_logit_error": (logits - gold).abs().amax(-1).tolist(),
+                }
             ),
             flush=True,
         )

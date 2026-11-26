@@ -36,4 +36,4 @@ The checks cover the 512-position window boundary, the full 2,048-position cache
 
 ## Qwen3.8-27B
 
-The upstream BF16 checkpoint reached **26.91 decode tokens/s** in stock vLLM on a 400 W RTX PRO 6000 Blackwell Server Edition. The expanded 56-prompt baseline measured 26.16 decode tokens/s. Lightning’s CUDA convolution and gated-delta updates now agree with eager FP32 on all 24 checked slot predictions through the full 64-layer decoder. End-to-end Lightning generation throughput is still unmeasured. [Setup, decoder layout and timings](cuda/qwen3.8-27b/README.md)
+The upstream BF16 checkpoint reached **26.91 decode tokens/s** in stock vLLM on a 400 W RTX PRO 6000 Blackwell Server Edition. The expanded 56-prompt baseline measured 26.16 decode tokens/s. Lightning’s packed CUDA projections, convolution and gated-delta updates reproduced all 24 checked slot predictions from eager FP32 through the full 64-layer decoder. The lossless Qwen text pack occupies 37.60 GiB. End-to-end Lightning generation throughput is still unmeasured. [Setup, decoder layout and timings](cuda/qwen3.8-27b/README.md)
