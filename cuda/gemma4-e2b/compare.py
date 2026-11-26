@@ -13,7 +13,16 @@ def make_runner(args, backend):
     if backend == "lithos":
         from run import Gemma
 
-        model = Gemma(args.data.resolve())
+        if args.model == "31b":
+            import sys
+
+            sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "gemma4-31b"))
+            from runner import Gemma31B
+
+            model = Gemma31B(args.data.resolve())
+            return model.run
+        else:
+            model = Gemma(args.data.resolve())
         return lambda ids, count: model.run(ids, count)["tokens"]
     if backend == "llama.cpp":
 
@@ -72,8 +81,9 @@ def timed(generate, ids, count):
     start = time.perf_counter()
     tokens = generate(ids, count)
     elapsed = time.perf_counter() - start
-    if len(tokens) != count:
-        raise RuntimeError(f"Requested {count} tokens, received {len(tokens)}")
+    ids_out = tokens["tokens"] if isinstance(tokens, dict) else tokens
+    if len(ids_out) != count:
+        raise RuntimeError(f"Requested {count} tokens, received {len(ids_out)}")
     return tokens, elapsed
 
 
@@ -95,6 +105,7 @@ if __name__ == "__main__":
         default=[],
         help="Append another JSON prompt set to the same engine session.",
     )
+    parser.add_argument("--model", choices=["e2b", "31b"], default="e2b")
     parser.add_argument("--rounds", type=int, default=3)
     args = parser.parse_args()
     if args.rounds < 1:
@@ -123,6 +134,10 @@ if __name__ == "__main__":
                         runner = runners[backend]
                         _, first_s = timed(runner, ids, 1)
                         tokens, full_s = timed(runner, ids, 120)
+                        counters = {}
+                        if isinstance(tokens, dict):
+                            counters = {k: tokens[k] for k in ("passes", "accepted")}
+                            tokens = tokens["tokens"]
                         row = {
                             "backend": backend,
                             "set": name,
@@ -133,5 +148,6 @@ if __name__ == "__main__":
                             "decode_tps": 119 / (full_s - first_s),
                             "full_tps": 120 / full_s,
                             "tokens": tokens,
+                            **counters,
                         }
                         print(json.dumps(row), file=out)

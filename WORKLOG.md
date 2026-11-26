@@ -29,3 +29,9 @@
 - Completed five alternating rounds on 36 prompts. On the original suite Lightning reached 411.64 decode tok/s versus 253.34 for stock vLLM and 377.81 full-turn tok/s versus 241.45. Fourteen additional short prompts gave a 60.4% pooled decode gain. The four context-length cases exposed the cost of serial prompt processing. [Final comparison](cuda/gemma4-e2b/RESULTS.md)
 - Independently teacher-forced every generated prefix through the official checkpoint in eager FP32. All 4,320 argmax decisions matched. Checked first disagreements with vLLM's top-five scores and ran memcheck, synccheck and racecheck. The current cubin is installed at the usual data path. The optional timing build stays separate.
 - Rebuilt the final cubin from committed source and compared it byte for byte with the timed binary. Rechecked all 360 paired rows and 36 FP32 trajectories against the stored IDs. On the same card, an additional 54-request run of two-token GPU n-gram vLLM measured 230.44 decode tok/s.
+
+## 2026-11-26 · Dense Gemma 4 31B bring-up
+
+- Bound all 832 BF16 text tensors from Google's pinned 31B checkpoint. The packer independently decoded each of the 30,696,013,824 matrix values and checked it against the source. It copied the other 1,331,516 values directly.
+- Adapted the score's three-slot CUDA schedule to 60 layers, grouped-query attention, and the global layers' shared K/V projection. Reused the E2B follower tables and policy. The initial 128-block build produced token 100 on the 30-token reference prompt, matching the independent CPU FP32 result.
+- Recompiled the shared source for E2B on the RTX 5090 and checked all 18 original 120-token trajectories against the saved Metal runs with guessing enabled and disabled. [31B build and verification instructions](cuda/gemma4-31b/README.md)

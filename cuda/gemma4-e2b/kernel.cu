@@ -21,6 +21,16 @@ constexpr uint kNS = 3; // slots the places are laid out for
 // there is one this pass) two on, behind slot 1's guess
 #define OFF(p) ((p) == 0u ? 0u : ((p) == cs ? 2u : 1u))
 
+#ifdef LIGHTNING_GEMMA_31B
+constexpr uint kLayers = 60u, kW = 5376u, kVocab = 262144u, kWindow = 1024u, kQH = 32u;
+constexpr uint kMaxPos = 2048u, kThreads = 1024u, kSG = 32u, kKvLayers = kLayers, kKW = 512u;
+constexpr uint kCacheWidth = 4096u, kEmbeddingTable = 1020u;
+constexpr float kEps = 1e-6f, kSqrtW = 73.32121111929344f;
+constexpr uint oX = 0u, oH = kW, oPART = 2 * kW, kSlot = oPART + kSG * kKW;
+constexpr uint oA = kSlot + 1, oACT = kSlot + 2, oGT = kSlot + 3;
+constexpr uint kBundle = kNS * kSlot, kAsidePlane = kLayers * kNS * kCacheWidth;
+constexpr uint EXS = 21504u, kHalf = kNS * EXS, EBEST = 2 * kHalf;
+#else
 constexpr uint kLayers = 35u, kW = 1536u, kVocab = 262144u, kPW = 256u, kWindow = 512u, kQH = 8u;
 constexpr uint kMaxPos = 2048, kThreads = 1024u, kSG = 32u, kKvLayers = 15u, kKW = 512u;
 constexpr float kEps = 1e-6f, kSqrtW = 39.191835884530846f, kInvSqrtW = 0.025515518153991442f;
@@ -33,6 +43,8 @@ constexpr uint kAsidePlane = kKvLayers * kNS * kKW;
 constexpr uint kBundle = oAside + 2u * kAsidePlane;
 // the exchange: two halves used in turn; in a half, each slot has its own stretch
 constexpr uint EXS = 12288u, kHalf = kNS * EXS, EBEST = 2u * kHalf;
+constexpr uint kCacheWidth = kKW, kEmbeddingTable = 596u;
+#endif
 constexpr uint kLayRow = 24u;
 constexpr uint kCtxMask = (1u << 23) - 1u; // places in the followers table, less one
 
@@ -236,6 +248,9 @@ extern "C" __global__ __launch_bounds__(1024) void lithos_forward(
     const uint *policy) {
     __shared__ float2 rotation[2][3][128];
     __shared__ float query_row[kKW], current_key[kKW], current_value[kKW];
+#ifdef LIGHTNING_GEMMA_31B
+    __shared__ float candidate_key[P][kKW], candidate_value[P][kKW];
+#endif
     __shared__ float red[P * kSG];
     __shared__ uint redi[P * kSG];
     __shared__ float redl[P * kSG];
@@ -249,11 +264,15 @@ extern "C" __global__ __launch_bounds__(1024) void lithos_forward(
     float *B = scratch + g * kBundle;
 #define AT(p, o) (B + (p) * kSlot + (o))
 
+#ifdef LIGHTNING_GEMMA_31B
+    float *KS = scratch + G * kBundle;
+#else
     float *KS = B + oAside; // guessed slots' K, kept aside
+#endif
     float *VS = KS + kAsidePlane;
     uint *HI = hist + g * (kMaxPos + 8u);
     uint *kplane = kv;
-    uint *vplane = kv + kKvLayers * kMaxPos * kKW;
+    uint *vplane = kv + kKvLayers * kMaxPos * kCacheWidth;
 
     uint meets = 0, pos = 0;
 #ifdef LIGHTNING_TIMESTAMPS
@@ -293,9 +312,9 @@ extern "C" __global__ __launch_bounds__(1024) void lithos_forward(
         }
         // # → ⊚   each slot's token row, unpacked from the packed output table
         {
-            const uint *etab = pk + ptab[3u * 596u];
-            const uint *xr = exrow + ptab[3u * 596u + 1u];
-            const uint base = (uint)ptab[3u * 596u + 2u];
+            const uint *etab = pk + ptab[3u * kEmbeddingTable];
+            const uint *xr = exrow + ptab[3u * kEmbeddingTable + 1u];
+            const uint base = (uint)ptab[3u * kEmbeddingTable + 2u];
             for (uint p = 0; p < P; p++) {
                 const uint3 *row = (const uint3 *)(etab + (ulong)tk[p] * (kW / 8u * 3u));
                 float *X = AT(p, oX);
@@ -318,6 +337,7 @@ extern "C" __global__ __launch_bounds__(1024) void lithos_forward(
         }
         BAR;
 
+#ifndef LIGHTNING_GEMMA_31B
         // per-layer inputs for all 35 layers:  · ⊚
         FOR_ROWS(r, kPLI) {
             Scores v = DOTS(595u, r, oX, kW);
@@ -355,11 +375,18 @@ extern "C" __global__ __launch_bounds__(1024) void lithos_forward(
         }
         BAR;
 
+#endif
         for (uint layer = 0; layer < kLayers; layer++) {
             const ulong *lr = lay + layer * kLayRow;
             const uint kind = (uint)lr[0], hw = (uint)lr[1], mid = (uint)lr[2], src = (uint)lr[3];
             const bool own = (src == layer);
             const uint qd = kQH * hw;
+#ifdef LIGHTNING_GEMMA_31B
+            const uint kv_heads = kind ? 4u : 16u;
+            const uint key_offset = qd, value_offset = qd + kv_heads * hw;
+#else
+            constexpr uint kv_heads = 1u, key_offset = 4096u, value_offset = 4608u;
+#endif
 #define TAB(n) (w1 + lr[4u + (n)])
 
             size_to(B, oH, oX, TAB(0), red, tid, lane, sg);
@@ -372,15 +399,27 @@ extern "C" __global__ __launch_bounds__(1024) void lithos_forward(
                         PUT(p, r, v[p]);
             }
             if (own)
-                FOR_ROWS(r, hw) {
+                FOR_ROWS(r, kv_heads * hw) {
+#ifdef LIGHTNING_GEMMA_31B
+                    if (kind) {
+                        // Global layers use the K projection for both K and V, with distinct normalization.
+                        Scores v = DOTT(3, r, oH, kW);
+                        if (lane == 0)
+                            for (uint p = 0; p < P; ++p) {
+                                PUT(p, key_offset + r, v[p]);
+                                PUT(p, value_offset + r, v[p]);
+                            }
+                        continue;
+                    }
+#endif
                     const PackedRow tables[] = {ROW(layer * 17u + 3, r, kW), ROW(layer * 17u + 5, r, kW)};
                     Scores values[2]{};
                     dot_rows(tables, exent, r, B + oH, kW, lane, kSlot, values);
                     const Scores kq = values[0], vq = values[1];
                     if (lane == 0)
                         for (uint p = 0; p < P; p++) {
-                            PUT(p, 4096u + r, kq[p]);
-                            PUT(p, 4608u + r, vq[p]);
+                            PUT(p, key_offset + r, kq[p]);
+                            PUT(p, value_offset + r, vq[p]);
                         }
                 }
             MEET;
@@ -388,12 +427,14 @@ extern "C" __global__ __launch_bounds__(1024) void lithos_forward(
             // block keeps its own speculative KV so shared-KV layers can reuse it.
             for (uint job = g; job < P * kQH; job += G) {
                 const uint p = job / kQH, h = job % kQH;
+                const uint kv_head = h / (kQH / kv_heads);
+                const uint head_offset = kv_head * hw;
                 // Warp zero prepares this head's query. Six other warps prepare
                 // K and V for the three positions in layers that produce KV.
                 if (sg == 0 || (own && sg <= 2 * P)) {
                     const bool query = sg == 0, value = sg > P;
                     const uint slot = query ? p : (sg - 1u) % P;
-                    const uint offset = query ? h * hw : (value ? 4608u : 4096u);
+                    const uint offset = query ? h * hw : (value ? value_offset : key_offset) + head_offset;
                     const float *row = LAST_ROWS + slot * EXS + offset;
                     float ss = 0.0f;
                     for (uint i = lane; i < hw; i += 32u)
@@ -422,13 +463,22 @@ extern "C" __global__ __launch_bounds__(1024) void lithos_forward(
                             float *current = value ? current_value : current_key;
                             current[i] = a;
                             current[i + half] = b;
-                            if (job == 0) {
-                                uint *cache = (value ? vplane : kplane) + (layer * kMaxPos + pos) * kKW;
+                            if (p == 0 && h % (kQH / kv_heads) == 0) {
+                                uint *cache = (value ? vplane : kplane) +
+                                              (layer * kMaxPos + pos) * kCacheWidth + head_offset;
                                 cache[i] = __float_as_uint(a);
                                 cache[i + half] = __float_as_uint(b);
                             }
                         } else {
-                            float *saved = (value ? VS : KS) + (layer * kNS + slot) * kKW;
+#ifdef LIGHTNING_GEMMA_31B
+                            float *local = value ? candidate_value[slot] : candidate_key[slot];
+                            local[i] = a;
+                            local[i + half] = b;
+                            if (p != 0 || h % (kQH / kv_heads) != 0)
+                                continue;
+#endif
+                            float *saved =
+                                (value ? VS : KS) + (layer * kNS + slot) * kCacheWidth + head_offset;
                             saved[i] = a;
                             saved[i + half] = b;
                         }
@@ -448,7 +498,7 @@ extern "C" __global__ __launch_bounds__(1024) void lithos_forward(
                         acc[m] = 0.0f;
                     }
                     for (uint t = t0 + sg; t <= pos; t += kSG) {
-                        uint base = (src * kMaxPos + t) * kKW + lane;
+                        uint base = (src * kMaxPos + t) * kCacheWidth + head_offset + lane;
                         float dd = 0.0f;
                         for (uint m = 0; m < per; m++) {
                             float kk = (own && t == pos) ? current_key[lane + 32u * m]
@@ -471,16 +521,22 @@ extern "C" __global__ __launch_bounds__(1024) void lithos_forward(
                     // A chained guess attends to its parent before attending to itself.
                     if (sg == 0u && p != 0u)
                         for (uint via = (p == cs ? 1u : p); via <= p; ++via) {
+#ifdef LIGHTNING_GEMMA_31B
+                            const float *via_key = candidate_key[via] + lane;
+                            const float *via_value = candidate_value[via] + lane;
+#else
                             uint a = (src * kNS + via) * kKW + lane;
+                            const float *via_key = KS + a, *via_value = VS + a;
+#endif
                             float dd = 0.0f;
                             for (uint m = 0; m < per; m++)
-                                dd += qv[m] * KS[a + 32u * m];
+                                dd += qv[m] * via_key[32u * m];
                             float score = warp_sum(dd);
                             float m_new = max(mx, score);
                             float corr = expf(mx - m_new), pr = expf(score - m_new);
                             l = l * corr + pr;
                             for (uint m = 0; m < per; m++)
-                                acc[m] = acc[m] * corr + pr * VS[a + 32u * m];
+                                acc[m] = acc[m] * corr + pr * via_value[32u * m];
                             mx = m_new;
                         }
                     // Rescale the warp-local softmax sums to a common maximum,
@@ -549,6 +605,9 @@ extern "C" __global__ __launch_bounds__(1024) void lithos_forward(
                         PUT(p, r, v[p]);
             }
             MEET;
+#ifdef LIGHTNING_GEMMA_31B
+            size_add(B, LAST_ROWS, TAB(12), (float)TAB(16)[0], red, tid, lane, sg);
+#else
             size_add(B, LAST_ROWS, TAB(12), 1.0f, red, tid, lane, sg);
 
             // per-layer input:  · ⊚ *
@@ -568,6 +627,7 @@ extern "C" __global__ __launch_bounds__(1024) void lithos_forward(
             }
             MEET;
             size_add(B, LAST_ROWS, TAB(15), (float)TAB(16)[0], red, tid, lane, sg);
+#endif
 #undef TAB
         }
 
@@ -577,7 +637,7 @@ extern "C" __global__ __launch_bounds__(1024) void lithos_forward(
             float best[4] = {-INFINITY, -INFINITY, -INFINITY, -INFINITY};
             uint bi[4] = {0u, 0u, 0u, 0u};
             FOR_ROWS(r, kVocab) {
-                Scores v = DOTS(596u, r, oH, kW);
+                Scores v = DOTS(kEmbeddingTable, r, oH, kW);
                 for (uint p = 0; p < P; p++)
                     if (v[p] > best[p]) {
                         best[p] = v[p];
@@ -802,9 +862,14 @@ extern "C" __global__ __launch_bounds__(1024) void lithos_forward(
             for (uint step = 0; step <= ctl[6]; step++) {
                 uint from = (step == 0u) ? right : cs;
                 for (uint kl = 0; kl < kKvLayers; kl++) {
-                    uint dst = (kl * kMaxPos + pos + 1u + step) * kKW;
-                    uint a = (kl * kNS + from) * kKW;
-                    for (uint i = tid; i < kKW; i += kThreads) {
+                    uint dst = (kl * kMaxPos + pos + 1u + step) * kCacheWidth;
+                    uint a = (kl * kNS + from) * kCacheWidth;
+#ifdef LIGHTNING_GEMMA_31B
+                    const uint used = kl % 6 == 5 ? 4 * 512 : 16 * 256;
+#else
+                    const uint used = kCacheWidth;
+#endif
+                    for (uint i = tid; i < used; i += kThreads) {
                         kplane[dst + i] = __float_as_uint(KS[a + i]);
                         vplane[dst + i] = __float_as_uint(VS[a + i]);
                     }

@@ -1,0 +1,83 @@
+"""Single-launch, three-slot Gemma 4 31B runner with losslessly packed BF16 weights."""
+
+import argparse
+import json
+import sys
+from pathlib import Path
+
+import cupy as cp
+import numpy as np
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "gemma4-e2b"))
+from run import MAX_POS, VOCAB, upload
+from run import Gemma as E2B
+
+
+class Gemma31B(E2B):
+    def __init__(self, data, groups=None):
+        device = cp.cuda.Device().attributes
+        if not device["CooperativeLaunch"]:
+            raise RuntimeError("Requires cooperative launch")
+        sm = device["MultiProcessorCount"]
+        self.groups = min(128, sm) if groups is None else groups
+        if not 1 <= self.groups <= sm:
+            raise ValueError("Use at most one block per SM")
+        self.kernel = cp.RawModule(
+            path=str(data / "kernel.cubin"), enable_cooperative_groups=True
+        ).get_function("lithos_forward")
+        packed = data / "pack"
+        expected_bytes = {
+            "packed.bin": 46044020736,
+            "norm.bin": 2663032,
+            "exrow.bin": 17966700,
+            "exent.bin": 15809508,
+            "tab.bin": 1021 * 3 * 8,
+            "layout.bin": 60 * 24 * 8,
+            "globals.bin": 5 * 8,
+        }
+        for name, size in expected_bytes.items():
+            if (packed / name).stat().st_size != size:
+                raise ValueError(f"Unexpected 31B binding size for {name}")
+        norms = upload(packed / "norm.bin", np.uint16)
+        self.weights = [norms, norms]
+        self.layout = upload(packed / "layout.bin", np.uint64)
+        self.globals = upload(packed / "globals.bin", np.uint64)
+        self.pack = [
+            upload(packed / name, t)
+            for name, t in (
+                ("packed.bin", np.uint32),
+                ("tab.bin", np.uint64),
+                ("exrow.bin", np.uint32),
+                ("exent.bin", np.uint32),
+            )
+        ]
+        self.next4, self.pairs, self.policy = [
+            upload(data / "guess" / name, np.uint32)
+            for name in ("next4.bin", "ctx.bin", "policy.bin")
+        ]
+        if [v.size for v in (self.next4, self.pairs, self.policy)] != [
+            4 * VOCAB,
+            4 * (1 << 23),
+            343,
+        ]:
+            raise ValueError("Unexpected follower tables")
+        self.kv = cp.empty(2 * 60 * MAX_POS * 4096, cp.uint32)
+        self.exchange = cp.empty(2 * 3 * 21504 + 6 * self.groups, cp.uint32)
+        self.scratch = cp.empty(
+            self.groups * 3 * (2 * 5376 + 32 * 512) + 2 * 60 * 3 * 4096, cp.float32
+        )
+        self.history = cp.empty(self.groups * (MAX_POS + 8), cp.uint32)
+
+
+if __name__ == "__main__":
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("data", type=Path)
+    parser.add_argument("ids", type=int, nargs="+")
+    parser.add_argument("--count", type=int, default=1)
+    parser.add_argument("--no-guess", action="store_true")
+    args = parser.parse_args()
+    print(
+        json.dumps(
+            Gemma31B(args.data.resolve()).run(args.ids, args.count, not args.no_guess)
+        )
+    )
