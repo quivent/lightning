@@ -1,4 +1,4 @@
-"""Measure a resident Qwen3.8-27B vLLM server with the original 18 Lightning prompts."""
+"""Measure a resident Qwen3.8-27B vLLM server with Lightning prompts."""
 
 import argparse
 import json
@@ -23,6 +23,10 @@ def main():
     parser.add_argument("--url", default="http://127.0.0.1:17492")
     parser.add_argument("--model", default="Qwen3.8-27B")
     parser.add_argument("--rounds", type=int, default=1)
+    parser.add_argument(
+        "--prompts", type=Path, action="append",
+        help="Use this prompt file (repeatable). Defaults to the original 18 prompts.",
+    )
     args = parser.parse_args()
     if args.rounds < 1:
         parser.error("--rounds must be positive")
@@ -47,16 +51,22 @@ def main():
         return tokens, elapsed
 
     inputs = []
-    for name, path in (
+    suites = (
         ("ref", TRIAL / "reference.json"),
         ("fresh", TRIAL / "receipts/fresh.json"),
         ("fresh2", TRIAL / "receipts/v2/fresh2.json"),
-    ):
+    )
+    if args.prompts:
+        suites = [(path.stem, path) for path in args.prompts]
+    for name, path in suites:
         for i, row in enumerate(json.loads(path.read_text())):
-            text = row["prompt"]
+            text = row["prompt"] if "prompt" in row else row["text"]
+            kind = row.get("kind", row.get("format"))
+            if kind not in {"raw", "completion", "chat"}:
+                raise ValueError(f"Unknown prompt format {kind!r}")
             request = (
                 {"prompt": text}
-                if row["kind"] == "raw"
+                if kind in {"raw", "completion"}
                 else {
                     "messages": [{"role": "user", "content": text}],
                     "add_generation_prompt": True,

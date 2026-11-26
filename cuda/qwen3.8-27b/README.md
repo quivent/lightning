@@ -28,3 +28,16 @@ python cuda/qwen3.8-27b/benchmark.py "$Q/baseline.jsonl"
 ```
 
 The harness uses the wording of the 18 original Gemma prompts. It tokenizes raw completions using Qwen's tokenizer and renders chat prompts with Qwen's own template with thinking disabled. After a warmup, it times separate one-token and 120-token requests over loopback and stores the input and output IDs. Pooled decode throughput divides 119 tokens per request by the summed difference in request durations. Full-turn throughput includes prompt processing.
+
+## Three-slot gated-delta CUDA implementation
+
+The first Lightning kernel for Qwen evaluates the recurrent core for all 48 value heads and three candidate positions. A warp keeps one column of the parent state in registers. It reuses that column for sibling guesses or propagates it through a chain and saves one 128-value correction per head and slot. Once logits select a branch, a separate kernel applies the accepted corrections to the persistent state. A three-slot correction buffer occupies 72 KiB per layer. Three full candidate states would occupy 9 MiB.
+
+On GPU 3, the CUDA check used checkpoint embeddings and first-layer projections for a real token prefix, with PyTorch calculating the branch-specific causal convolution. It compared each candidate output and each possible committed state against Transformers’ eager FP32 gated-delta implementation. Six cases passed. Maximum absolute differences were 4.77e-7 for outputs and 3.82e-6 for the recurrent state. This measures component correctness. End-to-end Lightning throughput is pending integration. [CUDA implementation](recurrent.cu) · [GPU check](check_recurrent.py) · [Measured errors](receipts/recurrent.jsonl.gz)
+
+The expanded BF16 vLLM baseline on the same GPU pooled **26.16 decode tokens/s**, **25.95 full-turn tokens/s** and **75.4 ms mean time through the first token** across 56 distinct short prompts. Each prompt generated 120 tokens in one warm round. [Original timings](receipts/vllm.jsonl.gz) · [38 additional timings](receipts/additional-vllm.jsonl.gz)
+
+```sh
+nvcc -O3 -arch=sm_120 --fmad=false -shared -Xcompiler=-fPIC cuda/qwen3.8-27b/recurrent.cu -o "$Q/recurrent.so"
+python cuda/qwen3.8-27b/check_recurrent.py "$Q/model" "$Q/recurrent.so" "$Q/baseline.jsonl"
+```
