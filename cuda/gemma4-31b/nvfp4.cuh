@@ -42,9 +42,53 @@ __device__ void emit(float x, float global_scale, unsigned char *buffer, uint sl
         buffer[P * max_columns / 2 + slot * (max_columns / 16) + col / 16] = scale.__x;
 }
 
-__device__ void project(const Matrix &m, const float *input, uint input_stride, uint rows, uint columns,
-                        float *output, uint output_stride, unsigned char *workspace, float *partial,
-                        bool multiply_gate, uint mirror_offset, uint role, float down_input_scale) {
+// The block that owns a slot uses the original warp and block reduction order.
+__device__ float inverse_rms(const float *row, uint width, float *partial) {
+    const uint tid = threadIdx.x;
+    float ss = 0;
+    for (uint i = tid; i < width; i += blockDim.x)
+        ss += row[i] * row[i];
+    ss = warp_sum(ss);
+    if (tid % 32 == 0)
+        partial[tid / 32] = ss;
+    __syncthreads();
+    float total = 0;
+    for (uint warp = 0; warp < blockDim.x / 32; ++warp)
+        total += partial[warp];
+    return rsqrtf(total / float(width) + 1e-6f);
+}
+
+__device__ void normalize_slots(float *state, const T *weight, float *partial, unsigned char *packed,
+                                float global_scale) {
+    for (uint slot = blockIdx.x; slot < P; slot += gridDim.x) {
+        float *row = state + slot * kSlot;
+        float rs = inverse_rms(row, kW, partial);
+        for (uint i = threadIdx.x; i < kW; i += blockDim.x) {
+            float value = row[i] * rs * float(weight[i]);
+            if (packed)
+                emit(value, global_scale, packed, slot, i);
+            else
+                row[kW + i] = value;
+        }
+        __syncthreads();
+    }
+}
+
+__device__ void add_residual(float *state, const float *rows, uint stride, const T *weight, float after,
+                             float *partial) {
+    for (uint slot = blockIdx.x; slot < P; slot += gridDim.x) {
+        const float *row = rows + slot * stride;
+        float *residual = state + slot * kSlot;
+        float rs = inverse_rms(row, kW, partial);
+        for (uint i = threadIdx.x; i < kW; i += blockDim.x)
+            residual[i] = (residual[i] + row[i] * rs * float(weight[i])) * after;
+        __syncthreads();
+    }
+}
+
+__device__ void project(const Matrix &m, uint rows, uint columns, float *output, uint output_stride,
+                        unsigned char *workspace, float *partial, bool multiply_gate, uint mirror_offset,
+                        uint role, float down_input_scale) {
     const uint tid = threadIdx.x, lane = tid % 32, warp = tid / 32;
     const InputGroup input_group = role < 6    ? attention_input
                                    : role == 6 ? attention_result
@@ -55,31 +99,7 @@ __device__ void project(const Matrix &m, const float *input, uint input_stride, 
     auto *sf = data + P * max_columns / 2;
     // Q/K/V share a normalized input and global scale, as do gate/up.
     // Attention and gated MLP results arrive packed from their producers.
-    const bool prepare = role == 1 || role == 9;
-    if (prepare && tid < 32)
-        for (uint group = blockIdx.x * 32 + tid; group < P * (columns / 16); group += gridDim.x * 32) {
-            uint p = group / (columns / 16), idx = group % (columns / 16);
-            float x[16], high = 0;
-#pragma unroll
-            for (int i = 0; i < 16; ++i) {
-                x[i] = float(T(input[p * input_stride + idx * 16 + i]));
-                high = fmaxf(high, fabsf(x[i]));
-            }
-            __nv_fp8_e4m3 scale(high * (m.input_global / 6.0f));
-            sf[p * (max_columns / 16) + idx] = scale.__x;
-            const float multiplier = scale.__x ? m.input_global / float(scale) : 0;
-#pragma unroll
-            for (int half = 0; half < 2; ++half) {
-                uint bits = 0;
-#pragma unroll
-                for (int i = 0; i < 8; ++i)
-                    bits |=
-                        uint(__nv_cvt_float_to_fp4(x[half * 8 + i] * multiplier, __NV_E2M1, cudaRoundNearest))
-                        << (4 * i);
-                act[p * words_per_input + idx * 2 + half] = bits;
-            }
-        }
-    if (prepare)
+    if (role == 1 || role == 9)
         cooperative_groups::this_grid().sync();
     else
         __syncthreads();
@@ -89,7 +109,11 @@ __device__ void project(const Matrix &m, const float *input, uint input_stride, 
         float c0 = 0, c1 = 0, c2 = 0, c3 = 0;
         for (uint k = warp; k < columns / 64; k += 32) {
             const ulong fragment = (ulong)tile * (columns / 64) + k;
-            const uint4 w = reinterpret_cast<const uint4 *>(m.weights)[fragment * 32 + lane];
+            // Stream each weight fragment once and favor the shared activation in L1.
+            uint4 w;
+            asm("ld.global.L1::evict_first.v4.u32 {%0,%1,%2,%3},[%4];"
+                : "=r"(w.x), "=r"(w.y), "=r"(w.z), "=r"(w.w)
+                : "l"(m.weights + fragment * 128 + lane * 4));
             const uint *x = act + (p % P) * words_per_input + 8 * k + q;
             uint ws = m.scales[fragment * 16 + p * 2 + (lane & 1)];
             uint xs = reinterpret_cast<uint *>(sf)[(p % P) * (max_columns / 64) + k];

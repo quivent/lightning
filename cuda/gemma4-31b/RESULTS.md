@@ -185,3 +185,17 @@ In the eight-prompt screen, preparing inputs once for the entire grid reached 16
 Each schedule returned all 6,720 saved target-only IDs and exactly the same pass and acceptance counts per prompt as its previous implementation. With three assistant calls the scheduling change improved decode by 13.9%. The matched vLLM result was 195.32 decode tok/s. [Two-assistant timings](receipts/nvfp4-score-default.jsonl.gz) · [Two assistant plus history](receipts/nvfp4-score-history.jsonl.gz) · [Three-assistant timings](receipts/nvfp4-score-assistant.jsonl.gz) · [Projection checks against FP64](receipts/nvfp4-score-projections.jsonl.gz)
 
 A rebuilt three-assistant kernel matched its own target-only replay on all 56 requests and at the 1,024-token window and 2,048-token cache boundaries. All 36 short-output checks across the three schedules matched. On the same four profiled requests the three-assistant pass fell from 20.92 to 18.46 ms, with the MLP down phase falling from 4.72 to 3.49 ms. [Independent replay](receipts/nvfp4-score-verify.jsonl.gz) · [Output-length checks](receipts/nvfp4-score-tails.jsonl.gz) · [Phase timers](receipts/nvfp4-score-phases.jsonl.gz)
+
+## One residual vector per verifier position
+
+Every resident block previously maintained a copy of every position’s residual vector and repeated its RMS reductions. Lightning now assigns each verifier position to one block. That block updates the residual and emits its packed normalized activation for all downstream matrix tiles. The last normalization publishes one FP32 vector per position to the vocabulary head and the assistant. The reduction order is unchanged. Weight fragment loads use an L1 eviction hint because each fragment is consumed once per pass.
+
+| Proposal sources | Previous decode tok/s | New decode tok/s | Full-turn tok/s | Mean first token (ms) |
+|---|---:|---:|---:|---:|
+| Google assistant ×2 | 146.93 | 159.37 | 137.29 | 127.39 |
+| Google assistant ×2, then history | 160.20 | 178.01 | 157.25 | 94.59 |
+| Google assistant ×3 | 167.85 | 185.73 | 163.21 | 94.52 |
+
+All three configurations reproduced every token ID and every pass count from the preceding 56-prompt runs. With three assistant calls in both engines, Lightning was 4.9% below vLLM’s 195.32 decode tok/s. At two assistant calls each, Lightning with an additional history candidate was 6.6% above vLLM’s 166.99. This latter comparison gives Lightning one extra verification position. [Two-assistant results](receipts/nvfp4-residual-default.jsonl.gz) · [Two assistant plus history](receipts/nvfp4-residual-history.jsonl.gz) · [Three-assistant results](receipts/nvfp4-residual-assistant.jsonl.gz)
+
+In an eight-prompt interleaved screen, one owner per position raised pooled decode from 170.96 to 187.66 tok/s. Four and sixteen copies yielded 187.61 and 187.29. In a second interleaved screen the L1 eviction hint raised the single-owner schedule from 187.91 to 190.17. Fusing the gate and up projections and replacing the existing barriers with cooperative-grid synchronization each failed to improve its paired baseline. [Interleaved runs and token IDs](receipts/nvfp4-residual-schedules.jsonl.gz) · [Projection reference checks](receipts/nvfp4-residual-projections.jsonl.gz)

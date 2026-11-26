@@ -20,12 +20,11 @@ __device__ float gelu(float x) { return 0.5f*x*(1+tanhf(0.7978845608f*(x+0.04471
 extern "C" __global__ void check(const nvfp4::Matrix *m, const float *x, unsigned n,
                                  unsigned k, float *out, unsigned char *work, unsigned producer) {
   __shared__ float partial[32*16*P];
-  if (producer) {
-    for (unsigned i=blockIdx.x*blockDim.x+threadIdx.x;i<P*k;i+=gridDim.x*blockDim.x)
-      nvfp4::emit(x[i],m->input_global,nvfp4::buffer(work,nvfp4::attention_result),i/k,i%k);
-    cooperative_groups::this_grid().sync();
-  }
-  nvfp4::project(*m,x,k,n,k,out,n,work,partial,false,0,producer ? 6 : 1,0);
+  const auto group = producer ? nvfp4::attention_result : nvfp4::attention_input;
+  for (unsigned i=blockIdx.x*blockDim.x+threadIdx.x;i<P*k;i+=gridDim.x*blockDim.x)
+    nvfp4::emit(x[i],m->input_global,nvfp4::buffer(work,group),i/k,i%k);
+  cooperative_groups::this_grid().sync();
+  nvfp4::project(*m,n,k,out,n,work,partial,false,0,producer ? 6 : 1,0);
 }
 """
 

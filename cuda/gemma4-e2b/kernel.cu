@@ -262,9 +262,9 @@ extern "C" __global__ __launch_bounds__(1024) void lithos_forward(
         }
         // # → ⊚   each slot's token row, unpacked from the packed output table
 #ifdef LIGHTNING_GEMMA_NVFP4
-        for (uint p = 0; p < P; ++p)
+        for (uint p = g; p < P; p += G)
             for (uint i = tid; i < kW; i += kThreads)
-                AT(p, oX)[i] = float(embedding[(ulong)tk[p]*kW+i])*kSqrtW;
+                scratch[p*kSlot + oX+i] = float(embedding[(ulong)tk[p]*kW+i])*kSqrtW;
 #else
         {
             const uint *etab = pk + ptab[3u * kEmbeddingTable];
@@ -349,21 +349,26 @@ extern "C" __global__ __launch_bounds__(1024) void lithos_forward(
 #endif
 #define TAB(n) (w1 + lr[4u + (n)])
 
+#ifdef LIGHTNING_GEMMA_NVFP4
+            nvfp4::normalize_slots(scratch,TAB(0),red,nvfp4::buffer(nv_inputs,nvfp4::attention_input),
+                                   matrices[layer*17+1].input_global);
+#else
             size_to(B, oH, oX, TAB(0), red, tid, lane, sg);
+#endif
 
             // Q, and K and V where this layer has its own
 #ifdef LIGHTNING_GEMMA_NVFP4
-            auto project = [&](uint role, uint rows, uint cols, const float *in, uint step,
+            auto project = [&](uint role, uint rows, uint cols,
                                uint out_offset = 0, bool mult = false, uint mirror = 0) {
                 auto *out = reinterpret_cast<float *>(ex + (meets & 1u) * kHalf) + out_offset;
-                nvfp4::project(matrices[layer * 17 + role], in, step, rows, cols, out, EXS, nv_inputs,
+                nvfp4::project(matrices[layer * 17 + role], rows, cols, out, EXS, nv_inputs,
                                nv_partial, mult, mirror, role, matrices[layer * 17 + 11].input_global);
             };
-            project(1, qd, kW, B + oH, kSlot);
-            project(3, kv_heads * hw, kW, B + oH, kSlot, key_offset, false,
+            project(1, qd, kW);
+            project(3, kv_heads * hw, kW, key_offset, false,
                     kind ? value_offset - key_offset : 0);
             if (!kind)
-                project(5, kv_heads * hw, kW, B + oH, kSlot, value_offset);
+                project(5, kv_heads * hw, kW, value_offset);
 #else
             FOR_ROWS(r, qd) {
                 Scores v = DOTT(1, r, oH, kW);
@@ -589,7 +594,7 @@ extern "C" __global__ __launch_bounds__(1024) void lithos_forward(
 
             // ·  ** Σ √ ⅟ *  ++
 #ifdef LIGHTNING_GEMMA_NVFP4
-            project(6, kW, qd, LAST_ROWS, EXS);
+            project(6, kW, qd);
 #else
             FOR_ROWS(r, kW) {
                 Scores v = DOTT(6, r, oA, qd);
@@ -599,13 +604,22 @@ extern "C" __global__ __launch_bounds__(1024) void lithos_forward(
             }
 #endif
             MEET;
+#ifdef LIGHTNING_GEMMA_NVFP4
+            nvfp4::add_residual(scratch,LAST_ROWS,EXS,TAB(7),1.0f,red);
+#else
             size_add(B, LAST_ROWS, TAB(7), 1.0f, red, tid, lane, sg);
+#endif
 
             // ** Σ √ ⅟ *  · · ⊚
-            size_to(B, oH, oX, TAB(8), red, tid, lane, sg);
 #ifdef LIGHTNING_GEMMA_NVFP4
-            project(9, mid, kW, B + oH, kSlot);
-            project(10, mid, kW, B + oH, kSlot, 0, true);
+            nvfp4::normalize_slots(scratch,TAB(8),red,nvfp4::buffer(nv_inputs,nvfp4::mlp_input),
+                                   matrices[layer*17+9].input_global);
+#else
+            size_to(B, oH, oX, TAB(8), red, tid, lane, sg);
+#endif
+#ifdef LIGHTNING_GEMMA_NVFP4
+            project(9, mid, kW);
+            project(10, mid, kW, 0, true);
 #else
             FOR_ROWS(r, mid) {
                 const PackedRow tables[] = {ROW(layer * 17u + 9, r, kW), ROW(layer * 17u + 10, r, kW)};
@@ -621,7 +635,7 @@ extern "C" __global__ __launch_bounds__(1024) void lithos_forward(
 
             // ·  ** Σ √ ⅟ *  ++
 #ifdef LIGHTNING_GEMMA_NVFP4
-            project(11, kW, mid, LAST_ROWS, EXS);
+            project(11, kW, mid);
 #else
             FOR_ROWS(r, kW) {
                 Scores v = DOTT(11, r, oACT, mid);
@@ -632,7 +646,11 @@ extern "C" __global__ __launch_bounds__(1024) void lithos_forward(
 #endif
             MEET;
 #ifdef LIGHTNING_GEMMA_31B
+#ifdef LIGHTNING_GEMMA_NVFP4
+            nvfp4::add_residual(scratch,LAST_ROWS,EXS,TAB(12),(float)TAB(16)[0],red);
+#else
             size_add(B, LAST_ROWS, TAB(12), (float)TAB(16)[0], red, tid, lane, sg);
+#endif
 #else
             size_add(B, LAST_ROWS, TAB(12), 1.0f, red, tid, lane, sg);
 
@@ -665,12 +683,17 @@ extern "C" __global__ __launch_bounds__(1024) void lithos_forward(
         constexpr bool need_logits = true;
 #endif
         if (need_logits) {
+#ifdef LIGHTNING_GEMMA_NVFP4
+            nvfp4::normalize_slots(scratch,w1+glb[4],red,nullptr,0);
+            cooperative_groups::this_grid().sync();
+#else
             size_to(B, oH, oX, w1 + glb[4], red, tid, lane, sg);
+#endif
             float best[4] = {-INFINITY, -INFINITY, -INFINITY, -INFINITY};
             uint bi[4] = {0u, 0u, 0u, 0u};
             FOR_ROWS(r, kVocab) {
 #ifdef LIGHTNING_GEMMA_NVFP4
-                auto v = nvfp4::head(embedding, r, B + oH, lane);
+                auto v = nvfp4::head(embedding, r, scratch + oH, lane);
 #else
                 Scores v = DOTS(kEmbeddingTable, r, oH, kW);
 #endif

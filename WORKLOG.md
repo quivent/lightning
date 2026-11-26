@@ -86,3 +86,7 @@ Instrumented the Lightning target and recorded the SM120 kernels vLLM dispatched
 ### Producer-scheduled FP4 inputs
 
 Gave each normalized vector one packed representation shared by its consumers, had attention and the gated MLP emit the next projection’s FP4 input, and wrote speculative KV directly to the final addresses in the four-slot chain. The three-assistant decode rate rose from 147.36 to 167.85 tok/s on RTX 5090 GPU 0. All 56 prompts retained identical token IDs and pass counts. Two assistant calls and one history proposal reached 160.20. [Implementation and timing receipts](cuda/gemma4-31b/RESULTS.md#producer-scheduled-nvfp4-on-rtx-5090)
+
+### Residual ownership by verifier position
+
+Assigned each position's residual updates and normalization to one CUDA block, published the resulting vectors to their consumers, and tested eviction policies for streamed target weights. On the same 56-prompt suite, three assistant calls reached 185.73 decode tok/s against vLLM at 195.32. Two assistant calls plus history reached 178.01, and two assistant calls alone reached 159.37. All three matched every previous token and acceptance count. [Measured schedules](cuda/gemma4-31b/RESULTS.md#one-residual-vector-per-verifier-position)

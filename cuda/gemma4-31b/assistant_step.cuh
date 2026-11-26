@@ -30,8 +30,13 @@ if (guessing && ctl[5] >= prompt_length && ctl[5] < turn_length) {
                     w = __uint_as_float(exent[e] & 0xffff0000u);
 #endif
             input[i] = w * kSqrtW;
-            if (!step)
+            if (!step) {
+#ifdef LIGHTNING_GEMMA_NVFP4
+                input[kW + i] = scratch[source_slot*kSlot+oH+i];
+#else
                 input[kW + i] = AT(source_slot, oH)[i];
+#endif
+            }
         }
         MEET;
         auto weight = [&](uint index) { return draft_weights + draft_offsets[index]; };
