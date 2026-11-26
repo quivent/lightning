@@ -42,3 +42,5 @@ Google's checkpoint stores all 832 learned text tensors in BF16. Lightning recon
 Lightning occupied about 47.4 GiB as reported by NVIDIA during the measured requests, including its CUDA context. The native text weights occupy 57.18 GiB before packing.
 
 The rented card reported 97,887 MiB, 188 SMs, a 300 W power limit and driver 595.71.05. The kernel was compiled for SM 120 with CUDA 13.2.86 and run with CuPy 14.2.0. The independent reference used Transformers 5.22.2, PyTorch 2.14.0, eager attention and highest-precision FP32 matrix multiplication. It ran on a separate RTX 5090 with CPU weight offload. All throughput measurements used the rented 6000.
+
+The default kernel also reproduced all 36 recorded sequences with guessing disabled. Both the 1,023-token input with four outputs and the 2,048-token input with one output passed the token and position-count checks. Device timestamps between output commits gave 66.42, 61.04, 34.42 and 50.36 decode tokens/s for the 128, 512, 1,024 and 1,928-token inputs respectively. [Guessing and boundary checks](receipts/check.jsonl.gz) · [Device timestamps](receipts/timing.jsonl.gz)
