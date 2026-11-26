@@ -38,6 +38,7 @@ def main():
                     "prompt": index,
                     "prompt_length": len(ids),
                     "output_count": len(full["tokens"]),
+                    "tokens": plain["tokens"],
                     "same_as_no_guess": same,
                     "valid_counts": counted,
                     "passes": full["passes"],

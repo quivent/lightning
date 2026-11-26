@@ -35,3 +35,9 @@
 - Bound all 832 BF16 text tensors from Google's pinned 31B checkpoint. The packer independently decoded each of the 30,696,013,824 matrix values and checked it against the source. It copied the other 1,331,516 values directly.
 - Adapted the score's three-slot CUDA schedule to 60 layers, grouped-query attention, and the global layers' shared K/V projection. Reused the E2B follower tables and policy. The initial 128-block build produced token 100 on the 30-token reference prompt, matching the independent CPU FP32 result.
 - Recompiled the shared source for E2B on the RTX 5090 and checked all 18 original 120-token trajectories against the saved Metal runs with guessing enabled and disabled. [31B build and verification instructions](cuda/gemma4-31b/README.md)
+
+## 2026-11-26 · 31B same-card comparison
+
+- Swept seven grid sizes on an RTX PRO 6000 Blackwell Max-Q and selected 168 blocks. Tested a second weight layout with coalesced warp reads and distributed speculative KV commits. The original layout completed the three-prompt follow-up faster and supplied all reported timings.
+- Measured 34.51 decode tokens/s versus 19.00 for stock vLLM over 18 prompts and three rounds. Full-turn rates were 31.38 versus 18.99 tokens/s. Time through the first token averaged 375.4 versus 57.4 ms. Lightning was faster at decode on all 18 prompts.
+- Verified all 2,160 recorded decisions against Google's eager FP32 model. Audited every learned GGUF tensor against Google's checkpoint. All 30,697,345,340 values matched, including the 421 tensors that llama.cpp stores expanded to FP32. [31B results, code and receipts](cuda/gemma4-31b/RESULTS.md)

@@ -60,11 +60,19 @@ def main():
             for i, seq in enumerate(sequences):
                 ids[i, : len(seq)] = torch.tensor(seq, device=device)
                 mask[i, : len(seq)] = 1
-            logits = model(input_ids=ids, attention_mask=mask, use_cache=False).logits
+            start_at = min(map(len, prompts)) - 1
+            logits = model(
+                input_ids=ids,
+                attention_mask=mask,
+                use_cache=False,
+                logits_to_keep=length - start_at,
+            ).logits
             if logits.dtype != torch.float32:
                 raise RuntimeError("FP32 logits required")
             for i, r in enumerate(group):
-                scores = logits[i, len(prompts[i]) - 1 : len(sequences[i])]
+                scores = logits[
+                    i, len(prompts[i]) - 1 - start_at : len(sequences[i]) - start_at
+                ]
                 expected = scores.argmax(-1).cpu().tolist()
                 divergent = [
                     {

@@ -1,6 +1,12 @@
 # Lightning
 
-Lightning runs the Lithos score for Gemma 4 E2B text generation in one persistent CUDA kernel. On one RTX 5090 it reached **411.64 decode tokens/s**, against **253.34 for stock vLLM** on the same card. The 62.5% gain covers 18 prompts, five repetitions, one request at a time and 120 greedy output tokens per request. [Full results and raw timings](cuda/gemma4-e2b/RESULTS.md)
+Lightning runs Gemma 4 E2B and dense 31B text generation in one persistent CUDA kernel per request. Both use losslessly stored BF16 weights, FP32 computation and the Lithos score's three-slot guessing schedule.
+
+On one **RTX PRO 6000 Blackwell Max-Q**, Gemma 4 31B reached **34.51 decode tokens/s** against **19.00 for stock vLLM**, an **81.6% gain** across 18 short prompts and three repetitions. Including prompt processing, the rates were 31.38 and 18.99 tokens/s. vLLM delivered the first token sooner, averaging 57 ms against Lightning's 375 ms. [31B results and raw timings](cuda/gemma4-31b/RESULTS.md) · [31B implementation and rebuild](cuda/gemma4-31b/README.md)
+
+## Gemma 4 E2B on RTX 5090
+
+On one RTX 5090 the E2B model reached **411.64 decode tokens/s**, against **253.34 for stock vLLM** on the same card. The 62.5% gain covers 18 prompts, five repetitions, one request at a time and 120 greedy output tokens per request. [Full results and raw timings](cuda/gemma4-e2b/RESULTS.md)
 
 | Same-card measurement | Lightning | vLLM BF16 |
 |---|---:|---:|

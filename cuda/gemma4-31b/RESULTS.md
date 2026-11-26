@@ -1,0 +1,28 @@
+# Gemma 4 31B results on RTX PRO 6000 Blackwell Max-Q
+
+## Original 18 prompts
+
+One dedicated RTX PRO 6000 Blackwell Max-Q ran each engine separately. Each engine completed three rounds on the same 18 prompts, one request at a time, with greedy sampling and 120 output tokens. Prompt lengths ranged from 7 to 48 tokens. The host measured a fresh one-token request and a fresh 120-token request for each timing. Decode throughput pools the 119 subsequent tokens per request. Full-turn throughput includes the prompt and the return of the output IDs to the caller. Model loading and warmup precede timing.
+
+| Engine | Decode tokens/s | Full-turn tokens/s | Mean time to first token |
+|---|---:|---:|---:|
+| Lightning | 34.51 | 31.38 | 375.4 ms |
+| vLLM 0.34.0 | 19.00 | 18.99 | 57.4 ms |
+
+Lightning's pooled decode gain over stock vLLM was **81.6%**. It was faster on all 18 prompts, with gains of at least 50% on 14. Across matched round numbers, the throughput ratios were 1.69×, 1.86× and 1.90×. Resampling the 18 prompt blocks gives a 95% bootstrap interval of 1.64–2.04×. The engines ran sequentially in separate sessions. This interval measures variation across prompts and does not account for differences in GPU clocks between sessions.
+
+The independent eager FP32 check agreed with Lightning on all 2,160 next-token decisions across the 18 prompts. Guessing was enabled throughout the timed runs. Stock vLLM produced the same full 120-token sequence on nine of the 18 prompts. [Raw timings and output IDs](receipts/original.jsonl.gz) · [FP32 decisions by position](receipts/fp32.jsonl.gz)
+
+## What the three slots did
+
+The follower tables and third-slot policy from the E2B trial were reused byte for byte. On one round of the original suite, 1,475 passes covered 2,557 positions. That includes 1,082 extra positions accepted from the speculative slots, with known prompt positions included in the count. The GPU evaluates all three positions against the same weight stream and commits only the verified branch's KV rows.
+
+The launch sweep tried 64 through 188 blocks. At 168 blocks the 5,376 warps divide the model's 5,376 output rows evenly. The original packed layout at 168 blocks averaged 40.88 ms per pass in a three-prompt follow-up. A trial that transposed the packed words within each warp and distributed KV commits averaged 46.67 ms. The measured build uses the original layout. The follow-up tested the original layout first, so clock drift also contributes to this comparison. [Launch sweep](receipts/smoke.jsonl.gz) · [Layout timings](receipts/sweep.jsonl.gz)
+
+## Precision and machine
+
+Google's checkpoint stores all 832 learned text tensors in BF16. Lightning reconstructs their values, accumulates in FP32, and stores its KV cache in FP32. vLLM ran its native BF16 configuration. llama.cpp used its BF16 GGUF with all layers offloaded. Each learned value in that GGUF matched Google's checkpoint. The 411 matrices contain the original BF16 bits, and the 421 smaller tensors contain their exact FP32 expansions. [GGUF weight audit](receipts/weights.json) · [Build, data revisions and verification commands](README.md)
+
+Lightning occupied about 47.4 GiB as reported by NVIDIA during the measured requests, including its CUDA context. The native text weights occupy 57.18 GiB before packing.
+
+The rented card reported 97,887 MiB, 188 SMs, a 300 W power limit and driver 595.71.05. The kernel was compiled for SM 120 with CUDA 13.2.86 and run with CuPy 14.2.0. The independent reference used Transformers 5.22.2, PyTorch 2.14.0, eager attention and highest-precision FP32 matrix multiplication. It ran on a separate RTX 5090 with CPU weight offload. All throughput measurements used the rented 6000.

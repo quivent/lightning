@@ -24,7 +24,15 @@ python "$L/runner.py" "$D" 2 105 9731 107 --count 16
 python "$Q/compare.py" lithos "$D" "$D/lithos.jsonl" --model 31b
 ```
 
-The packer consumes all 832 text tensors. For each large matrix it picks a 16-exponent range and stores eight 12-bit codes per three 32-bit words. The side table preserves the original BF16 bits for every exception. A second decoder walks each row and checks every bit against the source before publishing the pack. The tied embedding appears once. The small vectors and layer scalars are copied directly.
+The default launch uses 168 blocks of 1,024 threads on the measured 188-SM GPU. A warp handles a projection row. A 5,376-row projection divides evenly across the 5,376 warps.
+
+The packer consumes all 832 text tensors. For each large matrix it picks a 16-exponent range and stores eight 12-bit codes per three 32-bit words. The side table preserves the original BF16 bits for every exception. A second decoder walks each row and checks every bit against the source before publishing the pack. The 46,044,020,736-byte packed matrix file has SHA-256 `0c7c884c9a7ffd101b2477ed49dfcb939dbdcb1663f831912ee4dfe55fce50a7`. The row side table holds 3,952,377 exceptions. The tied embedding appears once. The small vectors and layer scalars are copied directly.
+
+The published BF16 GGUF contains the same 30,697,345,340 learned text values. All 411 matrices matched bit for bit. Its 421 FP32 vectors and scalars matched Google's values after exact BF16-to-FP32 expansion. The additional GGUF tensor stores rotary frequencies. Run the check with the pinned llama.cpp checkout's `gguf-py` on the Python path. [Weight audit](check_gguf.py)
+
+```sh
+PYTHONPATH="$D/llama.cpp/gguf-py" python "$L/check_gguf.py" "$D" "$D/gguf/gemma-4-31B-it-BF16.gguf"
+```
 
 ## Reproduce the comparisons
 
@@ -43,7 +51,13 @@ llama-server -m "$D/gguf/gemma-4-31B-it-BF16.gguf" -ngl 999 --lazy-mode off \
 python "$Q/compare.py" llama.cpp "$D" "$D/llama.jsonl" --model 31b --url http://127.0.0.1:17487
 ```
 
-To measure the additional prompts, repeat each comparison with a fresh output path and `--rounds 1 --prompts "$Q/receipts/holdout.json" --include-prompts "$Q/receipts/confirmation.json"`.
+To run the 14 additional short prompts and the four context lengths, decompress the saved sweep. Repeat each comparison with a fresh output path and the arguments below.
+
+```sh
+gzip -dc "$Q/receipts/context-sweep.json.gz" > "$D/context-sweep.json"
+extra=(--rounds 1 --prompts "$Q/receipts/holdout.json" --include-prompts "$Q/receipts/confirmation.json" --include-prompts "$D/context-sweep.json")
+python "$Q/compare.py" lithos "$D" "$D/lithos-extra.jsonl" --model 31b "${extra[@]}"
+```
 
 ## Check the tokens
 
@@ -51,8 +65,16 @@ To measure the additional prompts, repeat each comparison with a fresh output pa
 
 ```sh
 python "$L/verify.py" "$D" "$D/lithos.jsonl"
-python "$L/verify.py" "$D" "$D/lithos-extra.jsonl" \
-  --include-prompts "$Q/receipts/holdout.json" --include-prompts "$Q/receipts/confirmation.json"
+python "$L/verify.py" "$D" "$D/lithos-extra.jsonl" --batch 1 \
+  --include-prompts "$Q/receipts/holdout.json" --include-prompts "$Q/receipts/confirmation.json" --include-prompts "$D/context-sweep.json"
 python "$L/check.py" "$D" "$D/lithos.jsonl" "$D/lithos-extra.jsonl" \
-  --include-prompts "$Q/receipts/holdout.json" --include-prompts "$Q/receipts/confirmation.json"
+  --include-prompts "$Q/receipts/holdout.json" --include-prompts "$Q/receipts/confirmation.json" --include-prompts "$D/context-sweep.json"
+```
+
+For a direct device measurement, compile the timing variant and run the same long prompts. The kernel records the first and last output commits and counts the tokens emitted after the first verified pass. The stock vLLM comparison can also be repeated with its two-token GPU n-gram proposer.
+
+```sh
+nvcc -O3 -arch=sm_120 -DLIGHTNING_GEMMA_31B -DLIGHTNING_TIMESTAMPS -cubin "$Q/kernel.cu" -o "$D/timing.cubin"
+python "$L/time_commits.py" "$D" "$D/context-sweep.json" "$D/timing.cubin"
+CUDA_VISIBLE_DEVICES=0 OMP_NUM_THREADS=4 python "$Q/compare.py" vllm-ngram "$D" "$D/ngram.jsonl" --model 31b --rounds 1
 ```

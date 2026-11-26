@@ -19,7 +19,7 @@ class Gemma31B(E2B):
         if not device["CooperativeLaunch"]:
             raise RuntimeError("Requires cooperative launch")
         sm = device["MultiProcessorCount"]
-        self.groups = min(128, sm) if groups is None else groups
+        self.groups = min(168, sm) if groups is None else groups
         if not 1 <= self.groups <= sm:
             raise ValueError("Use at most one block per SM")
         self.kernel = cp.RawModule(

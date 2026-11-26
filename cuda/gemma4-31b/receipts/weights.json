@@ -1,0 +1,1 @@
+{"matching_tensors": 832, "types": {"BF16": 411, "values": 30697345340, "F32": 421}, "additional_gguf": ["rope_freqs.weight"]}
