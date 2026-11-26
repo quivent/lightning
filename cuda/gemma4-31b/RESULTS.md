@@ -233,3 +233,5 @@ An eight-prompt interleaved trial with four assistant proposals measured 199.73 
 | [Assistant ×4](receipts/nvfp4-private-head-assistant-assistant.jsonl.gz) | 206.66 | 183.43 | 78.36 |
 
 The three-assistant profile measured 15.97 ms per pass. The head phase fell from 2.53 to 1.83 ms. All five schedules retained the exact saved IDs, pass counts and acceptance counts on every prompt. The four-assistant kernel independently replayed all 56 outputs and both KV boundaries. The five schedules also passed 60 short-response tests. [Device phase timing](receipts/nvfp4-private-head-phases.jsonl.gz) · [Target-only replay](receipts/nvfp4-private-head-verify.jsonl.gz) · [Output lengths](receipts/nvfp4-private-head-tails.jsonl.gz)
+
+Repeating the three-assistant comparison in fresh processes on GPU 0 gave 195.71 decode tok/s for vLLM and 193.94 for Lightning. Their full-turn rates were 168.32 and 169.63, respectively. Each engine reproduced its first run's 56 output sequences. [vLLM repeat](receipts/nvfp4-vllm3-repeat.jsonl.gz) · [Lightning repeat](receipts/nvfp4-lightning3-repeat.jsonl.gz)
