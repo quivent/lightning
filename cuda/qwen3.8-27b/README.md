@@ -41,3 +41,15 @@ The expanded BF16 vLLM baseline on the same GPU pooled **26.16 decode tokens/s**
 nvcc -O3 -arch=sm_120 --fmad=false -shared -Xcompiler=-fPIC cuda/qwen3.8-27b/recurrent.cu -o "$Q/recurrent.so"
 python cuda/qwen3.8-27b/check_recurrent.py "$Q/model" "$Q/recurrent.so" "$Q/baseline.jsonl"
 ```
+
+## Full decoder branch check
+
+The CUDA implementation also computes the four-sample depthwise convolution for all three hypothetical inputs and commits its history along the verified path. Against the first-layer eager reference, the convolution outputs and all six committed histories agreed exactly on the checked prefix. [Combined convolution and recurrence check](receipts/conv-recurrent.jsonl.gz)
+
+The full-decoder check loads the upstream text checkpoint one layer at a time on GPU 3 and expands BF16 values to FP32. It prefills four benchmark prompts, then runs a chain and a sibling pair on each prefix. All 48 linear-attention layers use the CUDA convolution and recurrent kernels for those three candidate positions. The 16 full-attention layers use explicit causal masks and rotary positions for each branch. PyTorch handles prefill, projections, normalization, the MLP and vocabulary scoring. The reference separately evaluates each linear path with unmodified Transformers decoder layers. All 24 checked slot argmax results matched, including the alternate sibling. The check uses supplied candidate tokens and layer streaming, so it establishes numerical agreement for these forwards. A resident autoregressive Lightning throughput measurement remains open. [Full decoder check](check_decoder.py) · [Per-slot logits errors and token IDs](receipts/decoder-prefix.jsonl.gz)
+
+```sh
+for prompt in 0 3 7 15; do
+  python cuda/qwen3.8-27b/check_decoder.py "$Q/model" "$Q/recurrent.so" "$Q/baseline.jsonl" --prompt "$prompt"
+done
+```

@@ -24,7 +24,9 @@ def main():
     parser.add_argument("--model", default="Qwen3.8-27B")
     parser.add_argument("--rounds", type=int, default=1)
     parser.add_argument(
-        "--prompts", type=Path, action="append",
+        "--prompts",
+        type=Path,
+        action="append",
         help="Use this prompt file (repeatable). Defaults to the original 18 prompts.",
     )
     args = parser.parse_args()

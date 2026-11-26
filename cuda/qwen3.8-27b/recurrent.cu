@@ -78,3 +78,54 @@ extern "C" int commit_slots(float *state, const float *k, const float *decay, co
     commit<<<heads * width * width / threads, threads, 0, stream>>>(state, k, decay, deltas, chain, last);
     return cudaGetLastError();
 }
+
+namespace {
+constexpr int channels = 2 * key_heads * width + heads * width;
+
+// Each channel has three committed samples. The depth-four convolution
+// picks its history from the appropriate branch before applying SiLU.
+__global__ void convolve(const float *history, const float *input, const float *weights,
+                         bool chain, float *output) {
+    int c = blockIdx.x * blockDim.x + threadIdx.x;
+    float h0 = history[c], h1 = history[channels+c], h2 = history[2*channels+c];
+    float x0 = input[c], x1 = input[channels+c], x2 = input[2*channels+c];
+    for (int slot = 0; slot < slots; ++slot) {
+        const float x = slot == 0 ? x0 : (slot == 1 ? x1 : x2);
+        const float *w = weights + 4*c;
+        float sum = h0*w[0] + h1*w[1] + h2*w[2] + x*w[3];
+        output[slot*channels+c] = sum / (1.0f + expf(-sum));
+        if (slot == 0 || chain) {
+            h0 = h1;
+            h1 = h2;
+            h2 = x;
+        }
+    }
+}
+
+__global__ void commit_history(float *history, const float *input, bool chain, int last) {
+    int c = blockIdx.x * blockDim.x + threadIdx.x;
+    float a = history[c], b = history[channels+c], d = history[2*channels+c];
+    for (int slot = 0; slot <= last; ++slot) {
+        if (!chain && last == 2 && slot == 1) continue;
+        a = b;
+        b = d;
+        d = input[slot*channels+c];
+    }
+    history[c] = a;
+    history[channels+c] = b;
+    history[2*channels+c] = d;
+}
+}
+
+extern "C" int convolve_slots(const float *history, const float *input, const float *weights,
+                             int chain, float *output, cudaStream_t stream) {
+    convolve<<<channels / threads, threads, 0, stream>>>(history, input, weights, chain, output);
+    return cudaGetLastError();
+}
+
+extern "C" int commit_convolution(float *history, const float *input, int chain, int last,
+                                  cudaStream_t stream) {
+    if (last < 0 || last >= slots) return cudaErrorInvalidValue;
+    commit_history<<<channels / threads, threads, 0, stream>>>(history, input, chain, last);
+    return cudaGetLastError();
+}
