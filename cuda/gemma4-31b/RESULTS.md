@@ -217,3 +217,19 @@ Both five-position schedules reproduced all 6,720 saved Lightning target-only ID
 The four-assistant kernel independently replayed every saved continuation with guessing disabled. It also verified the sliding-window boundary with a 1,023-token prompt and four outputs and the cache limit with a 2,048-token prompt and one output. All token IDs and pass counts agreed. [Five-position replay](receipts/nvfp4-five-target-replay.jsonl.gz)
 
 At four Google assistant proposals per cycle, vLLM measured **213.59 decode tok/s**, **180.19 full-turn tok/s** and **108.84 ms** mean first-token time. It reproduced 56/56 complete sequences from its three-assistant run. Both engines used the same NVFP4 target and BF16 assistant. Across engines, 3/56 complete greedy sequences matched. [Matched four-assistant vLLM timings and token IDs](receipts/nvfp4-vllm-four.jsonl.gz)
+
+## Block-local vocabulary head inputs
+
+One block per verifier position still owns the residual and performs its final normalization. Once that vector is available to the whole grid, each block copies it into its existing private scratch area for the vocabulary scan. The scan reuses that copy across the block’s assigned rows of the 262,144-token vocabulary. The assistant continues to read the normalized vector published by the owner.
+
+An eight-prompt interleaved trial with four assistant proposals measured 199.73 decode tok/s with one shared input address and 211.27 with a copy per block. Unrolling the head loop alone gave 199.73, and changing the embedding load’s L1 eviction priority gave 199.72. Combining unrolling with a private copy gave 211.32. The implementation retains the private copy and the original loop. All 40 trial outputs matched the target-only IDs. [Interleaved head trials](receipts/nvfp4-head-trials.jsonl.gz)
+
+| Lightning proposal sources | Decode tok/s | Full-turn tok/s | Mean first token (ms) |
+|---|---:|---:|---:|
+| [Assistant ×2](receipts/nvfp4-private-head-default.jsonl.gz) | 164.85 | 141.39 | 126.86 |
+| [Assistant ×2, then history](receipts/nvfp4-private-head-history.jsonl.gz) | 186.01 | 163.58 | 93.84 |
+| [Assistant ×3](receipts/nvfp4-private-head-assistant.jsonl.gz) | 193.80 | 169.53 | 93.80 |
+| [Assistant ×3, then history](receipts/nvfp4-private-head-assistant-history.jsonl.gz) | 203.23 | 180.74 | 78.40 |
+| [Assistant ×4](receipts/nvfp4-private-head-assistant-assistant.jsonl.gz) | 206.66 | 183.43 | 78.36 |
+
+The three-assistant profile measured 15.97 ms per pass. The head phase fell from 2.53 to 1.83 ms. All five schedules retained the exact saved IDs, pass counts and acceptance counts on every prompt. The four-assistant kernel independently replayed all 56 outputs and both KV boundaries. The five schedules also passed 60 short-response tests. [Device phase timing](receipts/nvfp4-private-head-phases.jsonl.gz) · [Target-only replay](receipts/nvfp4-private-head-verify.jsonl.gz) · [Output lengths](receipts/nvfp4-private-head-tails.jsonl.gz)

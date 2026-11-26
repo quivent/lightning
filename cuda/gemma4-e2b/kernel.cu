@@ -723,6 +723,13 @@ extern "C" __global__ __launch_bounds__(1024) void lithos_forward(
 #ifdef LIGHTNING_GEMMA_NVFP4
             nvfp4::normalize_slots(scratch,w1+glb[4],red,nullptr,0);
             cooperative_groups::this_grid().sync();
+            // Each block scores thousands of vocabulary rows against the same small
+            // vector. Its private copy is used for the head scan only.
+            if (g != 0)
+                for (uint slot = 0; slot < P; ++slot)
+                    for (uint i = tid; i < kW; i += kThreads)
+                        AT(slot, oH)[i] = scratch[slot * kSlot + oH + i];
+            BAR;
 #else
             size_to(B, oH, oX, w1 + glb[4], red, tid, lane, sg);
 #endif
@@ -730,7 +737,7 @@ extern "C" __global__ __launch_bounds__(1024) void lithos_forward(
             uint bi[5] = {0u, 0u, 0u, 0u};
             FOR_ROWS(r, kVocab) {
 #ifdef LIGHTNING_GEMMA_NVFP4
-                auto v = nvfp4::head(embedding, r, scratch + oH, lane);
+                auto v = nvfp4::head(embedding, r, B + oH, lane);
 #else
                 Scores v = DOTS(kEmbeddingTable, r, oH, kW);
 #endif
