@@ -1,0 +1,62 @@
+[
+  {
+    "tool": "memcheck",
+    "groups": 128,
+    "prompt_ids": [
+      2,
+      0,
+      262143
+    ],
+    "count": 1,
+    "device": "0000:A1:00.0",
+    "result": {
+      "tokens": [
+        236768
+      ],
+      "passes": 1,
+      "accepted": 2,
+      "gpu_ms": 458.2348327636719
+    },
+    "summary": "ERROR SUMMARY: 0 errors"
+  },
+  {
+    "tool": "synccheck",
+    "groups": 7,
+    "prompt_ids": [
+      2,
+      0,
+      262143
+    ],
+    "count": 1,
+    "device": "0000:A1:00.0",
+    "result": {
+      "tokens": [
+        236768
+      ],
+      "passes": 1,
+      "accepted": 2,
+      "gpu_ms": 42.476383209228516
+    },
+    "summary": "ERROR SUMMARY: 0 errors"
+  },
+  {
+    "tool": "racecheck",
+    "groups": 7,
+    "prompt_ids": [
+      2,
+      0,
+      262143
+    ],
+    "count": 1,
+    "device": "0000:A1:00.0",
+    "result": {
+      "tokens": [
+        236768
+      ],
+      "passes": 1,
+      "accepted": 2,
+      "gpu_ms": 38396.28515625
+    },
+    "summary": "RACECHECK SUMMARY: 0 hazards displayed (0 errors, 0 warnings)"
+  }
+]

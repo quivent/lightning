@@ -177,6 +177,18 @@ if __name__ == "__main__":
     parser.add_argument("--count", type=int, default=16)
     parser.add_argument("--groups", type=int)
     parser.add_argument("--no-guess", action="store_true")
+    parser.add_argument(
+        "--device-timing", action="store_true", help="Read a LIGHTNING_TIMESTAMPS build"
+    )
     options = parser.parse_args()
     model = Gemma(options.data.resolve(), options.groups)
-    print(json.dumps(model.run(options.tokens, options.count, not options.no_guess)))
+    print(
+        json.dumps(
+            model.run(
+                options.tokens,
+                options.count,
+                not options.no_guess,
+                options.device_timing,
+            )
+        )
+    )

@@ -1,5 +1,40 @@
 # Gemma 4 E2B on one RTX 5090
 
+## Final streaming-weight schedule
+
+Gemma 4 E2B BF16 weights, greedy decoding, one request at a time, 120 generated tokens. Lightning and stock vLLM 0.34.0 stayed resident on the same RTX 5090 at PCI C1:00.0. Five repetitions alternated the order of the engines across prompts and rounds. The final build streams packed weights, reads each three-position input once for paired projections, and publishes stage completion with a device-scope counter. The original three-slot guessing policy was used throughout. [All 360 paired requests, timings and token IDs](receipts/stream-paired.jsonl.gz)
+
+| Short-prompt set | Lightning decode tok/s | vLLM decode tok/s | Decode gain | Lightning full-turn tok/s | vLLM full-turn tok/s |
+|---|---:|---:|---:|---:|---:|
+| Original 18 | 411.64 | 253.34 | 62.5% | 377.81 | 241.45 |
+| Six held out | 433.70 | 252.63 | 71.7% | 384.86 | 241.14 |
+| Eight confirmation prompts | 385.71 | 252.29 | 52.9% | 341.00 | 240.08 |
+| All 14 additional short prompts | 404.91 | 252.44 | 60.4% | 358.51 | 240.53 |
+
+On the original suite, Lightning won all 18 per-prompt decode comparisons and exceeded a 50% gain on 13. The pooled gain by round ranged from 61.8% to 63.2%. A 10,000-resample prompt-block bootstrap gave a 95% interval of 54.7–70.7% for this suite. Resampling the 14 additional short prompts gave 46.6–74.6%. These intervals describe sensitivity to the prompts in each fixed set. Mean time through the first token on the original set was 28.54 ms for Lightning and 27.28 ms for vLLM. The six held-out cases were set aside before the streaming-weight work. The eight confirmation cases were written after selecting the final kernel. [Prompts for the six](receipts/holdout.json) · [Prompts for the eight](receipts/confirmation.json) · [Paired summary calculation](summarize.py)
+
+An isolated five-round run of the final build gave 402.27 decode and 369.76 full-turn tok/s. On the same card the earlier isolated llama.cpp BF16 comparison measured 229.21 and 225.13. The 417.37 standalone development measurement used a different implementation. [Final standalone requests](receipts/stream-standalone.jsonl.gz) · [Standalone llama.cpp](receipts/attention-llama.jsonl.gz)
+
+A separate run of vLLM’s two-token GPU n-gram proposer on C1:00.0 measured 230.44 decode and 221.75 full-turn tok/s over 54 original-suite requests. Its mean first-token time was 24.73 ms. [GPU n-gram requests](receipts/stream-ngram.jsonl.gz)
+
+### Independent numerical checks
+
+- The official Google checkpoint under Hugging Face Transformers 5.22.2, using eager attention, FP32 weights and highest-precision FP32 matrix multiplication, selected the same token on **4,320 of 4,320 positions**. Each of 36 recorded Lightning trajectories was teacher-forced through the separate implementation. All 120 decisions per turn were checked. [Per-position FP32 argmaxes](receipts/stream-fp32.jsonl.gz) · [Verifier](verify_fp32.py)
+- All 2,160 original generated IDs agreed with the prior Metal kernel. Guessing on and off agreed on all 36 complete trajectories. Independent llama.cpp BF16 output matched all 18 original prompts and 33 of the 36 overall. In a separate stock vLLM BF16 log-probability audit, 17 of 36 trajectories matched. At the first differing position on the other 19, the CUDA choice was always in vLLM’s top two, at most 0.125 log-probability units below its chosen token. [Metal and guessing checks](receipts/stream-correctness.jsonl.gz) · [llama.cpp outputs](receipts/stream-llama-verify.jsonl.gz) · [First-divergence scores](receipts/stream-logit-audit.jsonl.gz)
+- Fourteen additional cases covered grids of 1–128 blocks, multiple attention jobs on one block, vocabulary limits, the sliding-window transition and all 2,048 usable positions. They matched guessing-off CUDA and the first CUDA checkpoint, with pass and acceptance counts accounting for every position. NVIDIA Compute Sanitizer reported zero errors in focused memcheck and synccheck runs and zero shared-memory hazards in racecheck on a one-pass turn. [Boundary results](receipts/stream-validation.jsonl.gz) · [Sanitizer results](receipts/stream-sanitizer.json)
+- An instrumented build timed the interval from the first output-producing pass to the last, counting only tokens produced after the first pass. The original suite gave **397.11 tok/s directly versus 397.19** by subtracting a separate one-token GPU event time, both on PCI A1:00.0. Host wall time determines the headline results above. [Device timestamps](receipts/stream-timestamp.jsonl.gz)
+
+### Context-length sweep
+
+These four synthetic inputs repeat a passage to reach the selected lengths. Their decode rates depend on the resulting continuations. Lightning processes known prompt positions through the same three-slot kernel. Its first-token time grew with input length, and vLLM had higher full-turn throughput on all four cases. The full runs returned 120 IDs from each engine. [Input IDs](receipts/context-sweep.json.gz) · [Same-launch timing cross-checks](receipts/stream-long-timing.jsonl.gz)
+
+| Input tokens | Lightning first token, ms | vLLM first token, ms | Lightning decode tok/s | vLLM decode tok/s | Lightning full-turn tok/s | vLLM full-turn tok/s |
+|---:|---:|---:|---:|---:|---:|---:|
+| 128 | 154.32 | 29.68 | 322.09 | 254.20 | 229.10 | 241.06 |
+| 512 | 663.43 | 29.25 | 442.63 | 252.73 | 128.72 | 239.95 |
+| 1,024 | 1,414.96 | 33.08 | 650.48 | 249.23 | 75.10 | 235.04 |
+| 1,928 | 2,858.53 | 56.88 | 582.98 | 249.30 | 39.18 | 224.63 |
+
 ## Concurrent attention across the three slots
 
 On a second RTX 5090 (PCI C1:00.0), Lightning reached **354.20 estimated decode tok/s** and **325.34 full-turn tok/s**. Mean first-token time was **32.87 ms**. The 54 wall-clock measurements cover the original 18 prompts with 120 outputs and three repetitions. [Standalone runs](receipts/attention-standalone.jsonl.gz)

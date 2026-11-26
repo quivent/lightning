@@ -1,3 +1,25 @@
 # Lightning
 
-Lightning runs the Gemma 4 E2B text score in one persistent CUDA launch on an RTX 5090. The [CUDA implementation and rebuild guide](cuda/gemma4-e2b/README.md) cover its three-slot guessing policy, packed weights and model binding. The [same-card measurements](cuda/gemma4-e2b/RESULTS.md) include raw token IDs and timings for Lithos, llama.cpp and vLLM. The [work log](WORKLOG.md) records measured changes.
+Lightning runs the Lithos score for Gemma 4 E2B text generation in one persistent CUDA kernel. On one RTX 5090 it reached **411.64 decode tokens/s**, against **253.34 for stock vLLM** on the same card. The 62.5% gain covers 18 prompts, five repetitions, one request at a time and 120 greedy output tokens per request. [Full results and raw timings](cuda/gemma4-e2b/RESULTS.md)
+
+| Same-card measurement | Lightning | vLLM BF16 |
+|---|---:|---:|
+| Decode throughput | 411.64 tok/s | 253.34 tok/s |
+| Full-turn throughput, including the prompt | 377.81 tok/s | 241.45 tok/s |
+| Mean time through the first token | 28.54 ms | 27.28 ms |
+
+Fourteen additional short prompts gave **404.91 versus 252.44 decode tokens/s**, a 60.4% gain. Prompt length matters. On a constructed 1,928-token input, Lightning took 2.86 seconds through the first output and vLLM took 57 ms. The persistent kernel advances through known prompt tokens with the same three slots it uses for generation. [Short prompts and context-length sweep](cuda/gemma4-e2b/RESULTS.md)
+
+## How the score runs on CUDA
+
+The score describes both the operations and their schedule. This handwritten CUDA implementation follows the earlier Metal realization. The host binds the model and launches a cooperative grid once per turn. The grid carries the residuals, attention state and token history through all 35 layers and across generated tokens. [Lithos score](reference/gemma4-e2b/gemma4_e2b_persistent_kernel.ls) · [CUDA kernel](cuda/gemma4-e2b/kernel.cu)
+
+1. **Get more positions from one weight read.** One slot holds the known token. Two slots try continuations from the prompt, prior text and counted follower tables. The third-slot policy chooses between an alternate next token and a continuation of the first guess. The kernel reads a packed weight once and applies it to all three positions. It commits a guessed slot and its cached keys and values only when the model verifies the token. On the original suite, 1,597 passes covered 2,557 positions, including known prompt positions.
+2. **Run independent attention jobs together.** Eight heads at each of three positions give 24 jobs. A block prepares the query, key and value it needs, then computes attention. The two head widths have specialized loops, and all layers reuse the rotary coefficients for that pass. This removed a grid-wide wait per layer and brought standalone decode to 354.20 tok/s.
+3. **Keep activations available while weights stream past.** The CUDA streaming-load hint gives the large packed weight reads lower cache retention priority. K/V and feed-forward gate/up projections reuse the same loaded inputs. Blocks publish completed rows through a device-scope counter and read the preceding stage’s rows directly from alternating buffers. With the same guesses and FP32 normalization order, the final implementation reached **402.27 tok/s standalone** and **411.64 tok/s paired with vLLM**. [Implementation history](WORKLOG.md) · [Rebuild and benchmark commands](cuda/gemma4-e2b/README.md)
+
+## How we checked it
+
+We fed the recorded prefixes through Google’s checkpoint independently, using Hugging Face eager attention and FP32 arithmetic. **All 4,320 next-token argmax decisions matched Lightning**, covering all 120 positions on each of 36 prompts. Guessing on and off also agreed on all 36 trajectories. The original 2,160 output IDs matched the saved Metal runs. [FP32 verifier](cuda/gemma4-e2b/verify_fp32.py) · [Per-position decisions](cuda/gemma4-e2b/receipts/stream-fp32.jsonl.gz)
+
+The checks cover the 512-position window boundary, the full 2,048-position cache, small grids and vocabulary endpoints. An instrumented build measured the interval between output commits inside the kernel. On the original suite, it gave 397.11 tok/s versus 397.19 from subtracting a one-token run on the same device. The comparison report includes llama.cpp, vLLM with a two-token GPU n-gram proposer, the first disagreements between engines, and focused CUDA sanitizer checks. [Verification results](cuda/gemma4-e2b/RESULTS.md)

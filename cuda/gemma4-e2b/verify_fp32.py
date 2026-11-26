@@ -34,13 +34,16 @@ if __name__ == "__main__":
             if (r := json.loads(line))["backend"] == "lithos" and r["round"] == 1
         }
     torch.set_float32_matmul_precision("highest")
-    model = Gemma4ForConditionalGeneration.from_pretrained(
-        args.data.resolve() / "google",
-        dtype=torch.float32,
-        attn_implementation="eager",
-        device_map={"": 0},
-        local_files_only=True,
-    ).eval()
+    model = (
+        Gemma4ForConditionalGeneration.from_pretrained(
+            args.data.resolve() / "google",
+            dtype=torch.float32,
+            attn_implementation="eager",
+            local_files_only=True,
+        )
+        .to("cuda")
+        .eval()
+    )
     if model.dtype != torch.float32:
         raise RuntimeError("Expected float32 weights")
     with torch.inference_mode():

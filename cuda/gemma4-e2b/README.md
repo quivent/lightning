@@ -97,6 +97,8 @@ compute-sanitizer --tool memcheck --error-exitcode 9 --kernel-name kns=lithos_fo
   "$D/venv/bin/python" "$lane/run.py" "$D" 2 0 262143 --count 1
 ```
 
+The FP32 verifier runs the official Google checkpoint with Hugging Face eager attention and FP32 matrix multiplication. For each recorded turn it feeds the prompt and recorded prefixes through the model and compares every next-token argmax.
+
 The boundary sweep compares the new path with the original CUDA checkpoint, checks each output with guessing disabled, and verifies pass accounting. It includes one through 2,048 input positions, both sides of the 512-token attention window, small cooperative grids, token IDs at vocabulary limits, and rejected inputs.
 
 The extended comparison runs the three original sets, six held-out prompts, eight confirmation prompts, and four constructed context lengths. Decode throughput pools the durations within each set. The report script resamples whole prompts, keeping all repetitions paired.
@@ -108,6 +110,9 @@ CUDA_VISIBLE_DEVICES=0 OMP_NUM_THREADS=4 "$D/vllm-env/bin/python" "$lane/compare
   --include-prompts "$D/context-sweep.json"
 "$D/venv/bin/python" "$lane/summarize.py" "$D/extended.jsonl" --sets ref fresh fresh2
 CUDA_VISIBLE_DEVICES=0 OMP_NUM_THREADS=4 "$D/vllm-env/bin/python" "$lane/audit_logits.py" "$D" \
+  --include-prompts "$lane/receipts/holdout.json" --include-prompts "$lane/receipts/confirmation.json" \
+  --include-prompts "$D/context-sweep.json"
+CUDA_VISIBLE_DEVICES=0 OMP_NUM_THREADS=4 "$D/vllm-env/bin/python" "$lane/verify_fp32.py" "$D" "$D/extended.jsonl" \
   --include-prompts "$lane/receipts/holdout.json" --include-prompts "$lane/receipts/confirmation.json" \
   --include-prompts "$D/context-sweep.json"
 ```
