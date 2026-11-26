@@ -16,6 +16,8 @@ The independent eager FP32 check agreed with Lightning on all 2,160 next-token d
 
 Lightning decoded 80.7% faster than llama.cpp across the original suite. Both produced the same complete sequence on 17 of the 18 prompts.
 
+In a separate single round, vLLM with a two-token GPU n-gram proposer reached **27.25 decode tokens/s** and **27.00 full-turn tokens/s** on the original 18 prompts. Lightning’s first round gave 35.51 and 32.29 respectively. The proposer uses matches of one to three preceding tokens. [Speculative vLLM timings](receipts/ngram.jsonl.gz)
+
 ## Additional prompts and context length
 
 Fourteen additional short prompts gave 39.73 decode tokens/s for Lightning, 18.35 for vLLM and 19.04 for llama.cpp in one round. Full-turn throughput was 33.93, 18.34 and 18.84 tokens/s respectively. The separate four-input sweep below used a repeated passage and generated 120 tokens per request. Long prompts expose the cost of evaluating known positions three at a time. [Additional timings and output IDs](receipts/additional.jsonl.gz)
