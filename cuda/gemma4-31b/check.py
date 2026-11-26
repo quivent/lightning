@@ -16,6 +16,11 @@ def main():
     parser.add_argument("data", type=Path)
     parser.add_argument("requests", nargs="+", type=Path)
     parser.add_argument("--include-prompts", action="append", type=Path, default=[])
+    parser.add_argument(
+        "--nvfp4",
+        type=Path,
+        help="Use the compressed-tensors target and the assistant in data/assistant",
+    )
     args = parser.parse_args()
     paths = {
         "ref": TRIAL / "reference.json",
@@ -24,7 +29,13 @@ def main():
         **{p.stem: p for p in args.include_prompts},
     }
     examples = {k: json.loads(p.read_text()) for k, p in paths.items()}
-    model = Gemma31B(args.data.resolve())
+    model = Gemma31B(args.data.resolve(), nvfp4=args.nvfp4)
+    if args.nvfp4:
+        from assistant import bind_assistant
+
+        bind_assistant(
+            model, args.data / "assistant/model.safetensors", args.data / "nvfp4.cubin"
+        )
 
     def check(name, index, ids, full):
         plain = model.run(ids, len(full["tokens"]), guessing=False)

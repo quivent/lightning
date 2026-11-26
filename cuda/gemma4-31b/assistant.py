@@ -51,4 +51,5 @@ def bind_assistant(model, checkpoint, cubin):
         cp.asarray(data),
         cp.asarray(offsets, dtype=cp.uint64),
         cp.empty(10752 + 3 * 16384, cp.float32),
+        *((model.nv_inputs,) if hasattr(model, "nv_inputs") else ()),
     )

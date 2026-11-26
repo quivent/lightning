@@ -1,0 +1,4 @@
+{"layer": 0, "projection": "self_attn.q_proj", "columns": 5376, "rows": 64, "slots": 3, "relative_l2": 2.649042628187829e-08, "max_abs": 2.193464752053842e-07}
+{"layer": 5, "projection": "self_attn.k_proj", "columns": 5376, "rows": 64, "slots": 3, "relative_l2": 2.4748542250945275e-08, "max_abs": 1.1276483746769372e-07}
+{"layer": 19, "projection": "mlp.gate_proj", "columns": 5376, "rows": 64, "slots": 3, "relative_l2": 2.381933589078177e-08, "max_abs": 8.967435860540718e-08}
+{"layer": 59, "projection": "mlp.down_proj", "columns": 21504, "rows": 64, "slots": 3, "relative_l2": 2.5055888226795404e-08, "max_abs": 2.199597020080546e-07}

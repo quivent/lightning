@@ -8,13 +8,13 @@ from pathlib import Path
 import cupy as cp
 import numpy as np
 
-sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "gemma4-e2b"))
+sys.path.append(str(Path(__file__).resolve().parents[1] / "gemma4-e2b"))
 from run import MAX_POS, VOCAB, upload
 from run import Gemma as E2B
 
 
 class Gemma31B(E2B):
-    def __init__(self, data, groups=None, followers=None):
+    def __init__(self, data, groups=None, followers=None, nvfp4=None):
         device = cp.cuda.Device().attributes
         if not device["CooperativeLaunch"]:
             raise RuntimeError("Requires cooperative launch")
@@ -25,9 +25,37 @@ class Gemma31B(E2B):
         kernel_name = (
             "kernel-followers.cubin" if followers is not None else "kernel.cubin"
         )
+        if nvfp4 is not None:
+            kernel_name = "nvfp4.cubin"
         self.kernel = cp.RawModule(
             path=str(data / kernel_name), enable_cooperative_groups=True
         ).get_function("lithos_forward")
+        if nvfp4 is None:
+            self.bind_lossless(data)
+        else:
+            from nvfp4 import bind_nvfp4
+
+            bind_nvfp4(self, nvfp4)
+        self.next4, self.pairs, self.policy = [
+            upload(data / "guess" / name, np.uint32)
+            for name in ("next4.bin", "ctx.bin", "policy.bin")
+        ]
+        if [v.size for v in (self.next4, self.pairs, self.policy)] != [
+            4 * VOCAB,
+            4 * (1 << 23),
+            343,
+        ]:
+            raise ValueError("Unexpected follower tables")
+        if followers is not None:
+            self.next4, self.pairs = self.follower_overlay(followers)
+        self.kv = cp.empty(2 * 60 * MAX_POS * 4096, cp.uint32)
+        self.exchange = cp.empty(2 * 3 * 21504 + 6 * self.groups, cp.uint32)
+        self.scratch = cp.empty(
+            self.groups * 3 * (2 * 5376 + 32 * 512) + 2 * 60 * 3 * 4096, cp.float32
+        )
+        self.history = cp.empty(self.groups * (MAX_POS + 8), cp.uint32)
+
+    def bind_lossless(self, data):
         packed = data / "pack"
         expected_bytes = {
             "packed.bin": 46044020736,
@@ -54,24 +82,6 @@ class Gemma31B(E2B):
                 ("exent.bin", np.uint32),
             )
         ]
-        self.next4, self.pairs, self.policy = [
-            upload(data / "guess" / name, np.uint32)
-            for name in ("next4.bin", "ctx.bin", "policy.bin")
-        ]
-        if [v.size for v in (self.next4, self.pairs, self.policy)] != [
-            4 * VOCAB,
-            4 * (1 << 23),
-            343,
-        ]:
-            raise ValueError("Unexpected follower tables")
-        if followers is not None:
-            self.next4, self.pairs = self.follower_overlay(followers)
-        self.kv = cp.empty(2 * 60 * MAX_POS * 4096, cp.uint32)
-        self.exchange = cp.empty(2 * 3 * 21504 + 6 * self.groups, cp.uint32)
-        self.scratch = cp.empty(
-            self.groups * 3 * (2 * 5376 + 32 * 512) + 2 * 60 * 3 * 4096, cp.float32
-        )
-        self.history = cp.empty(self.groups * (MAX_POS + 8), cp.uint32)
 
     def follower_overlay(self, followers):
         context = upload(followers / "ctx.bin", np.uint32)

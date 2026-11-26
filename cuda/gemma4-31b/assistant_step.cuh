@@ -5,10 +5,15 @@ if (guessing && ctl[5] >= prompt_length && ctl[5] < turn_length) {
     uint source_slot = ctl[6] ? cs : ctl[4];
     float *input = draft_work, *projected = input + 10752, *temp = projected + 16384, *query = temp + 16384;
     for (uint step = 0; step < 2 && newpos + 1 + step < turn_length; ++step) {
+#ifndef LIGHTNING_GEMMA_NVFP4
         const uint *xr = exrow + ptab[3u * kEmbeddingTable + 1];
         const uint3 *row =
             reinterpret_cast<const uint3 *>(pk + ptab[3u * kEmbeddingTable]) + (ulong)draft_id * (kW / 8);
+#endif
         for (uint i = g * kThreads + tid; i < kW; i += G * kThreads) {
+#ifdef LIGHTNING_GEMMA_NVFP4
+            float w = float(embedding[(ulong)draft_id*kW+i]);
+#else
             uint j = i % 8, bit = j * 12, word = bit / 32, shift = bit % 32;
             const uint *words = reinterpret_cast<const uint *>(row + i / 8);
             uint code = words[word] >> shift;
@@ -18,6 +23,7 @@ if (guessing && ctl[5] >= prompt_length && ctl[5] < turn_length) {
             for (uint e = xr[draft_id]; e < xr[draft_id + 1]; ++e)
                 if ((exent[e] & 65535) == i)
                     w = __uint_as_float(exent[e] & 0xffff0000u);
+#endif
             input[i] = w * kSqrtW;
             if (!step)
                 input[kW + i] = AT(source_slot, oH)[i];

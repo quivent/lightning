@@ -19,7 +19,17 @@ def make_runner(args, backend):
             sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "gemma4-31b"))
             from runner import Gemma31B
 
-            model = Gemma31B(args.data.resolve(), followers=args.followers)
+            model = Gemma31B(
+                args.data.resolve(), followers=args.followers, nvfp4=args.nvfp4
+            )
+            if args.nvfp4:
+                from assistant import bind_assistant
+
+                bind_assistant(
+                    model,
+                    args.assistant_dir / "model.safetensors",
+                    args.data / "nvfp4.cubin",
+                )
             return model.run
         else:
             model = Gemma(args.data.resolve())
@@ -127,7 +137,14 @@ if __name__ == "__main__":
         type=Path,
         help="Local Hugging Face assistant directory for vllm-mtp",
     )
+    parser.add_argument(
+        "--nvfp4", type=Path, help="Lightning compressed-tensors Gemma checkpoint"
+    )
     args = parser.parse_args()
+    if args.nvfp4 and (
+        args.model != "31b" or args.backend != "lithos" or not args.assistant_dir
+    ):
+        parser.error("--nvfp4 requires lithos, --model 31b and --assistant-dir")
     if args.backend == "vllm-mtp" and not args.assistant_dir:
         parser.error("vllm-mtp requires --assistant-dir")
     if args.followers and (
