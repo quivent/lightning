@@ -38,6 +38,8 @@ The checks cover the 512-position window boundary, the full 2,048-position cache
 
 ## Qwen3.8-27B
 
+With native MTP, Lightning pooled **69.93 decode tok/s** against **58.04 for vLLM with native MTP**. All 112 Lightning requests cleared 56 tok/s and matched the saved eager FP32 outputs. [Measured results](cuda/qwen3.8-27b/README.md#native-mtp-in-the-persistent-kernel)
+
 The resident Qwen3.8-27B persistent kernel reached **42.08 decode tokens/s** against **26.16** for stock vLLM across 56 short prompts on a 400 W RTX PRO 6000 Server Edition. It matched **6,720/6,720** eager FP32 predictions. The lossless text pack occupies 37.60 GiB. [Implementation, reproduction and timings](cuda/qwen3.8-27b/README.md#resident-persistent-generation)
 
 ## Four-bit checkpoints
