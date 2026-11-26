@@ -65,3 +65,22 @@ We froze 24 additional prompts before testing new kernels. Each engine generated
 | | llama.cpp | 19.13 | 18.94 | 116.8 |
 
 The default Lightning kernel agreed with eager FP32 on all **7,200 generated token decisions across 60 distinct prompts**, including the four long inputs. [Frozen additional inputs](receipts/extended.json) · [Three-engine measurements](receipts/extended.jsonl.gz) · [Additional FP32 decisions](receipts/extended-fp32.jsonl.gz)
+
+## Model-specific guessing
+
+We trained an additional follower bank using public assistant messages and continuations generated for 512 separate training inputs. On the Max-Q card we alternated the original and new banks within each prompt, with one full-model request at a time and 120 output tokens. Both used the same packed weights and three-slot FP32 verifier. [Training sources and reproduction](README.md#optional-31b-follower-bank)
+
+| Short prompts | Original decode tokens/s | New decode tokens/s | Original passes | New passes |
+|---|---:|---:|---:|---:|
+| Original 18 | 35.52 | 36.86 | 1,475 | 1,414 |
+| Earlier additional 14 | 39.61 | 40.06 | 1,054 | 1,037 |
+| Newly frozen 24 | 33.16 | 34.32 | 2,064 | 1,991 |
+| **All 56** | **35.36** | **36.43** | **4,593** | **4,442** |
+
+Across the 56 short prompts, pooled decode gained 3.05% and full-turn throughput rose from 31.24 to 32.05 tokens/s. Mean first-token latency was 475.5 ms with the original bank and 478.4 ms with the new bank. The new bank improved decode time on 36 of 56 prompts. The original bank's separate three-engine run above measured 37.49 tokens/s. The alternating trial compares the two banks under the same session's clock and temperature conditions.
+
+A four-slot CUDA tree with a third candidate reduced pass count further, from 272 to 254 on three development prompts using the new bank. Additional per-pass work reduced pooled decode from 32.83 to 29.14 tokens/s. A separate full-model weight-layout screen tested five variants on one development input, in randomized order over four rounds. Splitting packed words into byte and nibble planes averaged 1,295 ms per request against 1,308 ms for the original representation. Cached global reads and explicit L2 prefetch measured 1,567 and 1,350 ms respectively. The main comparison uses the original three-slot weight layout. [Slot trials](receipts/development-slots.jsonl.gz) · [Memory layout trials](receipts/development-layouts.jsonl.gz)
+
+Both banks independently matched all 7,200 stored eager FP32 decisions across all 60 prompts in the alternating trial, including inputs of 128, 512, 1,024 and 1,928 tokens. A 20,000-sample paired bootstrap over the 56 short prompts gave a 95% interval of 1.017–1.046× for the decode throughput ratio. This describes prompt variation within the measured session. [Paired timings, token IDs and FP32 checks](receipts/paired-followers.jsonl.gz)
+
+Staging the three normalized activation vectors in 63 KiB of dynamic shared memory per block returned the same tokens and pass counts on the three development prompts. Pooled decode measured 30.80 tokens/s against 31.75 for the ordinary activation path. [Shared-memory trial](receipts/shared-activations.jsonl.gz)

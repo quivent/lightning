@@ -19,7 +19,7 @@ def make_runner(args, backend):
             sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "gemma4-31b"))
             from runner import Gemma31B
 
-            model = Gemma31B(args.data.resolve())
+            model = Gemma31B(args.data.resolve(), followers=args.followers)
             return model.run
         else:
             model = Gemma(args.data.resolve())
@@ -106,8 +106,17 @@ if __name__ == "__main__":
         help="Append another JSON prompt set to the same engine session.",
     )
     parser.add_argument("--model", choices=["e2b", "31b"], default="e2b")
+    parser.add_argument(
+        "--followers",
+        type=Path,
+        help="Use additional Gemma 31B Lightning follower tables",
+    )
     parser.add_argument("--rounds", type=int, default=3)
     args = parser.parse_args()
+    if args.followers and (
+        args.model != "31b" or args.backend not in ("lithos", "paired")
+    ):
+        parser.error("--followers applies to Gemma 31B Lightning")
     if args.rounds < 1:
         parser.error("--rounds must be positive")
     backends = ["vllm", "lithos"] if args.backend == "paired" else [args.backend]

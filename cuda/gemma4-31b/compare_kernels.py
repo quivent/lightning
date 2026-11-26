@@ -20,6 +20,8 @@ def main():
     parser.add_argument("output", type=Path)
     parser.add_argument("--rounds", type=int, default=2)
     parser.add_argument("--prompts", type=Path)
+    parser.add_argument("--include-prompts", type=Path, action="append", default=[])
+    parser.add_argument("--candidate-followers", type=Path)
     args = parser.parse_args()
     if args.rounds < 1:
         parser.error("--rounds must be positive")
@@ -32,15 +34,21 @@ def main():
             "fresh2": TRIAL / "receipts/v2/fresh2.json",
         }
     )
+    prompts.update({p.stem: p for p in args.include_prompts})
     inputs = [
         (name, i, row["prompt_ids"])
         for name, path in prompts.items()
         for i, row in enumerate(json.loads(path.read_text()))
     ]
-    with gzip.open(Path(__file__).parent / "receipts/fp32.jsonl.gz", "rt") as file:
-        expected = {
-            (r["set"], r["prompt"]): r["fp32_argmax"] for r in map(json.loads, file)
-        }
+    expected = {}
+    for name in ("fp32.jsonl.gz", "extended-fp32.jsonl.gz"):
+        with gzip.open(Path(__file__).parent / "receipts" / name, "rt") as file:
+            expected.update(
+                {
+                    (r["set"], r["prompt"]): r["fp32_argmax"]
+                    for r in map(json.loads, file)
+                }
+            )
     model = Gemma31B(args.data.resolve())
     kernels = {
         "baseline": model.kernel,
@@ -48,8 +56,15 @@ def main():
             path=str(args.candidate.resolve()), enable_cooperative_groups=True
         ).get_function("lithos_forward"),
     }
-    for kernel in kernels.values():
+    tables = {"baseline": (model.next4, model.pairs)}
+    tables["candidate"] = (
+        model.follower_overlay(args.candidate_followers)
+        if args.candidate_followers
+        else tables["baseline"]
+    )
+    for label, kernel in kernels.items():
         model.kernel = kernel
+        model.next4, model.pairs = tables[label]
         model.run(inputs[0][2], 120)
     with args.output.open("x", buffering=1) as out:
         for rep in range(args.rounds):
@@ -59,6 +74,7 @@ def main():
                     order.reverse()
                 for label in order:
                     model.kernel = kernels[label]
+                    model.next4, model.pairs = tables[label]
                     first, first_s = timed(model.run, ids, 1)
                     full, full_s = timed(model.run, ids, 120)
                     gold = expected[name, i]

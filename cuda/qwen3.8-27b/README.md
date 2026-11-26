@@ -53,3 +53,20 @@ for prompt in 0 3 7 15; do
   python cuda/qwen3.8-27b/check_decoder.py "$Q/model" "$Q/recurrent.so" "$Q/baseline.jsonl" --prompt "$prompt"
 done
 ```
+
+## Packed CUDA projections
+
+The text checkpoint binds 851 tensors containing 26,895,998,464 BF16 values. For each of its 498 matrices, the packer encodes eight weights per three words with exact exceptions and independently reconstructs every row against the checkpoint. Smaller vectors and convolution taps retain their original BF16 bytes. The resulting text pack occupies **37.60 GiB**, down from 50.10 GiB of raw BF16 values. [Pack inventory](receipts/pack.json) · [Packer](pack.py)
+
+The packed projection kernel uses the three-slot FP32 dot product shared with Gemma. During full-decoder verification, it handles the candidate rows of every linear projection and the vocabulary head. Prefill uses PyTorch. The comparison uses full source weights and independent linear paths for the eager reference. Loading one layer at a time allows the reference and CUDA checks to coexist with the resident vLLM service on GPU 3.
+
+```sh
+L=cuda/qwen3.8-27b
+python "$L/pack.py" "$Q/model" "$Q/pack"
+nvcc -O3 -arch=sm_120 --fmad=false -shared -Xcompiler=-fPIC \
+  "$L/recurrent.cu" "$L/project.cu" -o "$Q/projected.so"
+for prompt in 0 3 7 15; do
+  python "$L/check_decoder.py" "$Q/model" "$Q/projected.so" "$Q/baseline.jsonl" \
+    --pack "$Q/pack" --prompt "$prompt"
+done
+```

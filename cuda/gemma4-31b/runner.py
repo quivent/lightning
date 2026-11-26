@@ -14,7 +14,7 @@ from run import Gemma as E2B
 
 
 class Gemma31B(E2B):
-    def __init__(self, data, groups=None):
+    def __init__(self, data, groups=None, followers=None):
         device = cp.cuda.Device().attributes
         if not device["CooperativeLaunch"]:
             raise RuntimeError("Requires cooperative launch")
@@ -22,8 +22,11 @@ class Gemma31B(E2B):
         self.groups = min(168, sm) if groups is None else groups
         if not 1 <= self.groups <= sm:
             raise ValueError("Use at most one block per SM")
+        kernel_name = (
+            "kernel-followers.cubin" if followers is not None else "kernel.cubin"
+        )
         self.kernel = cp.RawModule(
-            path=str(data / "kernel.cubin"), enable_cooperative_groups=True
+            path=str(data / kernel_name), enable_cooperative_groups=True
         ).get_function("lithos_forward")
         packed = data / "pack"
         expected_bytes = {
@@ -61,12 +64,25 @@ class Gemma31B(E2B):
             343,
         ]:
             raise ValueError("Unexpected follower tables")
+        if followers is not None:
+            self.next4, self.pairs = self.follower_overlay(followers)
         self.kv = cp.empty(2 * 60 * MAX_POS * 4096, cp.uint32)
         self.exchange = cp.empty(2 * 3 * 21504 + 6 * self.groups, cp.uint32)
         self.scratch = cp.empty(
             self.groups * 3 * (2 * 5376 + 32 * 512) + 2 * 60 * 3 * 4096, cp.float32
         )
         self.history = cp.empty(self.groups * (MAX_POS + 8), cp.uint32)
+
+    def follower_overlay(self, followers):
+        context = upload(followers / "ctx.bin", np.uint32)
+        singles = upload(followers / "next4.bin", np.uint32)
+        if (
+            context.size != 4 * (1 << 23)
+            or singles.size != 4 * VOCAB
+            or self.pairs.size != context.size
+        ):
+            raise ValueError("Unexpected sizes for the follower tables")
+        return singles, cp.concatenate((context, self.pairs))
 
 
 if __name__ == "__main__":
@@ -75,9 +91,14 @@ if __name__ == "__main__":
     parser.add_argument("ids", type=int, nargs="+")
     parser.add_argument("--count", type=int, default=1)
     parser.add_argument("--no-guess", action="store_true")
+    parser.add_argument(
+        "--followers", type=Path, help="Use the 31B follower tables and overlay kernel"
+    )
     args = parser.parse_args()
     print(
         json.dumps(
-            Gemma31B(args.data.resolve()).run(args.ids, args.count, not args.no_guess)
+            Gemma31B(args.data.resolve(), followers=args.followers).run(
+                args.ids, args.count, not args.no_guess
+            )
         )
     )

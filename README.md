@@ -6,6 +6,8 @@ On one **RTX PRO 6000 Blackwell Max-Q**, Gemma 4 31B reached **34.51 decode toke
 
 The wider single-round Gemma 31B comparison covers 56 distinct short prompts. Lightning pooled **37.49 decode tokens/s**, vLLM 19.07 and llama.cpp 19.13. All 7,200 generated token decisions across those prompts and four long-context cases matched eager FP32. [Expanded results](cuda/gemma4-31b/RESULTS.md#expanded-comparison-across-60-distinct-prompts)
 
+A second guess table learned from separate 31B training continuations reduced passes from 4,593 to 4,442 over the 56 short prompts. Alternating both kernels in one session gave **36.43 versus 35.36 decode tokens/s**. [31B guessing experiment](cuda/gemma4-31b/RESULTS.md#model-specific-guessing)
+
 ## Gemma 4 E2B on RTX 5090
 
 On one RTX 5090 the E2B model reached **411.64 decode tokens/s**, against **253.34 for stock vLLM** on the same card. The 62.5% gain covers 18 prompts, five repetitions, one request at a time and 120 greedy output tokens per request. [Full results and raw timings](cuda/gemma4-e2b/RESULTS.md)

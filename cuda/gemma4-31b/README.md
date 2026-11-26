@@ -94,3 +94,28 @@ python "$L/compare_kernels.py" "$D" "$D/skip-prompt-head.cubin" "$D/context-pair
 The runner loads the weights once and switches between the baseline and candidate kernels. It reverses their order across prompts and repetitions. Both the one-token and 120-token runs must match the recorded FP32 reference.
 
 The 300 W Max-Q follow-up additionally compiled the fixed 31B layer dimensions into the kernel. Add `-DLIGHTNING_FIXED_31B_GEOMETRY` to the candidate build above to reproduce that variant. The packer verifies the dimensions and layer types against the checkpoint before runtime.
+
+## Optional 31B follower bank
+
+The optional kernel first looks up two- and three-token contexts in a Gemma 31B follower bank. An absent context falls back to the original E2B bank. Single-token candidates come from the new bank. The same three-slot policy, FP32 arithmetic, weights and KV cache verify each candidate.
+
+The training source is the first UltraChat 200k training shard at revision `8049631c405ae6576f93f445c6b8166f76f5505a`. We sampled 384 chat prompts and 128 completion prefixes with seed 8871, using at most one input per source conversation. Screening excluded training inputs sharing a seven-word sequence or word-set Jaccard similarity above 0.4 with the short evaluation prompts. The pinned 31B BF16 model generated up to 224 greedy tokens per training input using batched vLLM. Those batches serve only to build the tables. Benchmark requests run individually. [Frozen training IDs and prompt tokens](receipts/teacher-prompts.json.gz) · [Teacher continuations](receipts/teacher.jsonl.gz)
+
+The builder uses the first 40 million UTF-8 bytes of assistant messages, including the final complete message, and counts the 512 prompt-continuation sequences with weight 96. Regenerating from the supplied continuations reproduced both table files byte for byte. SHA-256 begins `69b6b2dfb3b6519d` for the context bank and `3acf5f70ccbaf5be` for single-token followers.
+
+```sh
+hf download HuggingFaceH4/ultrachat_200k --repo-type dataset \
+  --revision 8049631c405ae6576f93f445c6b8166f76f5505a \
+  data/train_sft-00000-of-00003-a3ecf92756993583.parquet --local-dir "$D/ultrachat"
+python "$L/train_followers.py" "$D/google" "$D/teacher-tables" \
+  --parquet "$D/ultrachat/data/train_sft-00000-of-00003-a3ecf92756993583.parquet"
+nvcc -O3 -arch=sm_120 -DLIGHTNING_GEMMA_31B -DLIGHTNING_FOLLOWER_OVERLAY \
+  -cubin "$Q/kernel.cu" -o "$D/kernel-followers.cubin"
+python "$L/runner.py" "$D" 2 105 9731 107 --count 16 --followers "$D/teacher-tables"
+python "$L/compare_kernels.py" "$D" "$D/kernel-followers.cubin" "$D/paired-followers.jsonl" \
+  --rounds 1 --candidate-followers "$D/teacher-tables" \
+  --include-prompts "$Q/receipts/holdout.json" --include-prompts "$Q/receipts/confirmation.json" \
+  --include-prompts "$L/receipts/extended.json" --include-prompts "$D/context-sweep.json"
+```
+
+To regenerate teacher continuations in the vLLM environment, run `python "$L/train_followers.py" "$D/google" "$D/teacher.jsonl.gz" --generate` and pass that file with `--continuations` to the builder.
