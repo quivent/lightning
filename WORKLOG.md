@@ -98,3 +98,7 @@ Extended the linear chain to four proposed tokens with three or four Google assi
 ### Local vocabulary scan
 
 Kept one normalized vector per verifier position, then copied it into each block's existing scratch space once before its vocabulary scan. Four learned proposals reached 206.66 decode tok/s. Three learned proposals plus history reached 203.23, and three learned proposals alone reached 193.80. Replayed the four-assistant schedule with guessing disabled and validated the boundary cases. [Full results](cuda/gemma4-31b/RESULTS.md#block-local-vocabulary-head-inputs)
+
+### RTX 5090 handoff after the three-proposal comparison
+
+Saved the experimental target kernel, its measured SM120a binary, compiler recipe, per-prompt results and trial sources. The full suite reached 198.76 decode tok/s against vLLM’s 195.71 with three assistant proposals each. The checked-in source rebuilt with identical kernel instructions. The next rig can start by replaying this binary at the KV boundaries, then port register ownership and prefetch to the general verifier and test four learned proposals. [Handoff and exact commands](cuda/gemma4-31b/experiments/target-lookahead/README.md)

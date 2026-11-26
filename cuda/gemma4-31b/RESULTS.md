@@ -235,3 +235,19 @@ An eight-prompt interleaved trial with four assistant proposals measured 199.73 
 The three-assistant profile measured 15.97 ms per pass. The head phase fell from 2.53 to 1.83 ms. All five schedules retained the exact saved IDs, pass counts and acceptance counts on every prompt. The four-assistant kernel independently replayed all 56 outputs and both KV boundaries. The five schedules also passed 60 short-response tests. [Device phase timing](receipts/nvfp4-private-head-phases.jsonl.gz) · [Target-only replay](receipts/nvfp4-private-head-verify.jsonl.gz) · [Output lengths](receipts/nvfp4-private-head-tails.jsonl.gz)
 
 Repeating the three-assistant comparison in fresh processes on GPU 0 gave 195.71 decode tok/s for vLLM and 193.94 for Lightning. Their full-turn rates were 168.32 and 169.63, respectively. Each engine reproduced its first run's 56 output sequences. [vLLM repeat](receipts/nvfp4-vllm3-repeat.jsonl.gz) · [Lightning repeat](receipts/nvfp4-lightning3-repeat.jsonl.gz)
+
+## Target residuals in registers and next-projection prefetch
+
+On one RTX 5090, both engines used the same Gemma 4 31B NVFP4 target checkpoint and three proposals from the Google BF16 assistant. Each row is a warm, single-request run over the same 56 prompts with 120 greedy output tokens each. Decode throughput pools the 6,664 tokens after the first token of each request. Full-turn throughput includes all 6,720 tokens and prompt processing.
+
+| Engine and run | Decode tok/s | Full-turn tok/s |
+|---|---:|---:|
+| [Lightning before the target changes](receipts/nvfp4-lightning3-repeat.jsonl.gz) | 193.94 | 169.63 |
+| [Lightning experimental target kernel](receipts/nvfp4-target-lookahead.jsonl.gz) | **198.76** | **174.18** |
+| [vLLM repeat](receipts/nvfp4-vllm3-repeat.jsonl.gz) | 195.71 | 168.32 |
+
+The score identifies the owner of each verifier position’s residual and the next consumer of each activation. The owner retains the residual in thread registers across layers. Ahead of the attention output, gate and down projections and the next layer’s query projection, warps request the first tile of target weights and scales in L2 while the input is still being prepared. The experimental kernel also specializes the model geometry.
+
+In an interleaved eight-prompt screen, the starting kernel measured 197.36 decode tok/s, register ownership alone 201.53, adding prefetch 202.64, and adding fixed geometry 203.58. A separate screen that computed only the final layer’s KV for known prompt positions reduced mean first-token time from 112.3 to 110.7 ms, with essentially the same decode rate. That change is separate from the 198.76 result. [Trial data](receipts/nvfp4-target-lookahead-trials.jsonl.gz) · [Trial sources and compiler logs](receipts/nvfp4-target-lookahead-trial-sources.tar.gz)
+
+The full run led the vLLM repeat by 1.56% in decode and 3.48% in full-turn throughput. Every Lightning prompt retained the previous run’s pass and acceptance counts, totaling 2,589 target passes. All 6,720 IDs matched saved Lightning target-only replay. Across engines, 54/56 first IDs and 3/56 full continuations matched. The new kernel has one full-suite timing run. The four-proposal vLLM result of 213.59 remains a separate benchmark. [Saved target-only replay](receipts/nvfp4-private-head-verify.jsonl.gz) · [Exact kernel, binary and restart instructions](experiments/target-lookahead/README.md)
