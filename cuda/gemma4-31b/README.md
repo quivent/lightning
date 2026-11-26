@@ -137,3 +137,11 @@ python "$L/measure_assistant.py" "$D" "$D/assistant-timing.jsonl" --rounds 2
 ```
 
 The measurement helper uses the repository's fixed prompts and reference IDs, plus the four long inputs in `$D/context-sweep.json`. The assistant uses the verified KV prefix for both draft steps. The target owns the final token choice and commits its own KV values. [Implementation and results](RESULTS.md#two-learned-proposals-in-the-persistent-kernel)
+
+To reproduce the vLLM two-proposal comparison in its environment, run the following command after downloading the same assistant.
+
+```sh
+python "$Q/compare.py" vllm-mtp "$D" "$D/vllm-assistant.jsonl" --model 31b \
+  --assistant-dir "$D/mtp-trial/hf" --rounds 1 --include-prompts "$Q/receipts/holdout.json" \
+  --include-prompts "$Q/receipts/confirmation.json" --include-prompts "$L/receipts/extended.json"
+```

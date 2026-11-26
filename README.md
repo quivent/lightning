@@ -39,3 +39,7 @@ The checks cover the 512-position window boundary, the full 2,048-position cache
 ## Qwen3.8-27B
 
 The resident Qwen3.8-27B persistent kernel reached **42.08 decode tokens/s** against **26.16** for stock vLLM across 56 short prompts on a 400 W RTX PRO 6000 Server Edition. It matched **6,720/6,720** eager FP32 predictions. The lossless text pack occupies 37.60 GiB. [Implementation, reproduction and timings](cuda/qwen3.8-27b/README.md#resident-persistent-generation)
+
+## Four-bit checkpoints
+
+The Qwen mixed-NVFP4 and Gemma GGUF Q4_0 paths each have a separate recipe covering weight formats, cache precision, greedy correctness and the same 56-prompt comparison. [Q4 port and benchmark recipe](cuda/quantized/README.md)

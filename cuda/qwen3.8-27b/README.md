@@ -89,3 +89,5 @@ python "$L/verify.py" "$Q/model" "$Q/persistent.jsonl" "$Q/persistent-fp32.jsonl
 ```
 
 Use the first UltraChat training shard pinned in the Gemma follower recipe. The benchmark reads the original and additional Qwen prompt IDs from `baseline.jsonl` and `additional.jsonl`. The runner uses PyTorch for allocation, CUDA launch through the runtime and returning the results. All decoder operations execute inside the cooperative kernel. [Corpus instructions](../gemma4-31b/README.md#optional-31b-follower-bank)
+
+On the same card and 56 prompt IDs, the stock vLLM native two-token MTP configuration measured **58.04 pooled decode tok/s** and exceeded 40 on all 56 requests. This is the stronger baseline for native MTP. Its measured minimum was 46.34 tok/s. [vLLM native MTP receipts](receipts/mtp-vllm.jsonl.gz) · [Reproduction harness](compare_mtp.py)
