@@ -1,0 +1,820 @@
+// CUDA target trial for the Gemma 4 E2B score, derived from Sayer's stage-8
+// gemma4_e2b_spec.metal. One cooperative grid owns the full turn.
+#include <cooperative_groups.h>
+#include <cuda_bf16.h>
+#include <cuda_runtime.h>
+using T = __nv_bfloat16;
+struct Scores {
+    float x, y, z;
+    __device__ float operator[](unsigned slot) const { return slot == 0 ? x : (slot == 1 ? y : z); }
+};
+
+__device__ inline float warp_sum(float v) {
+    for (int d = 16; d; d >>= 1)
+        v += __shfl_xor_sync(0xffffffffu, v, d);
+    return v;
+}
+constexpr uint P = 3;
+constexpr uint kNS = 3; // slots the places are laid out for
+// where a slot stands, counted from the true position: a guessed slot one on; the following slot (cs, when
+// there is one this pass) two on, behind slot 1's guess
+#define OFF(p) ((p) == 0u ? 0u : ((p) == cs ? 2u : 1u))
+
+constexpr uint kLayers = 35u, kW = 1536u, kVocab = 262144u, kPW = 256u, kWindow = 512u, kQH = 8u;
+constexpr uint kMaxPos = 2048, kThreads = 1024u, kSG = 32u, kKvLayers = 15u, kKW = 512u;
+constexpr float kEps = 1e-6f, kSqrtW = 39.191835884530846f, kInvSqrtW = 0.025515518153991442f;
+constexpr uint kPLI = kLayers * kPW; // 8960
+// one slot's working places (floats); a bundle holds P of them kSlot apart, then the K and V kept aside
+constexpr uint oX = 0u, oH = 1536u, oQ = 3072u, oK = 7168u, oV = 7680u, oA = 8192u, oD = 12288u,
+               oACT = 13824u, oPLI = 26112u, oGT = 35072u, oPART = 35328u;
+constexpr uint kSlot = 53248; // Float stride retained from the stage-8 scratch layout.
+constexpr uint oAside = kNS * kSlot;
+constexpr uint kAsidePlane = kKvLayers * kNS * kKW;
+constexpr uint kBundle = oAside + 2u * kAsidePlane;
+// the exchange: two halves used in turn; in a half, each slot has its own stretch
+constexpr uint EXS = 12288u, kHalf = kNS * EXS, EBEST = 2u * kHalf;
+constexpr uint kLayRow = 24u;
+constexpr uint kCtxMask = (1u << 23) - 1u; // places in the followers table, less one
+
+#define PUT(p, i, value) ex[(meets & 1u) * kHalf + (p) * EXS + (i)] = __float_as_uint((float)(value))
+#define GET(p, i) __uint_as_float(ex[((meets - 1u) & 1u) * kHalf + (p) * EXS + (i)])
+#define BAR __syncthreads()
+// rows dealt out beforehand: lane group s of S takes a fixed share
+#define FOR_ROWS(r, R) for (uint r = (s * (R)) / S, r##_end = ((s + 1u) * (R)) / S; r < r##_end; r++)
+
+// One read of a packed row; every slot's sum is made from the same unpacked weight.
+#define F12(f) __uint_as_float((((f) & 0x800u) << 20) | ((base << 23) + (((f) & 0x7ffu) << 16)))
+__device__ inline Scores lane_dot12(const uint *w, const uint *xr, const uint *xe, uint r, uint base,
+                                    const float *in, uint columns, uint lane, uint stride) {
+    const uint3 *row = (const uint3 *)w;
+    const float *i0 = in;
+    const float *i1 = in + stride;
+    const float *i2 = in + 2u * stride;
+
+    float a0 = 0.0f;
+    float a1 = 0.0f;
+    float a2 = 0.0f;
+    for (uint j = lane; j < columns / 8u; j += 32u) {
+        uint3 u = row[j];
+        float4 x00 = reinterpret_cast<const float4 *>(i0)[2 * j + 0];
+        float4 x01 = reinterpret_cast<const float4 *>(i1)[2 * j + 0];
+        float4 x02 = reinterpret_cast<const float4 *>(i2)[2 * j + 0];
+        {
+            float v = F12(u.x & 0xfffu);
+            a0 = fmaf(v, x00.x, a0);
+            a1 = fmaf(v, x01.x, a1);
+            a2 = fmaf(v, x02.x, a2);
+        }
+        {
+            float v = F12((u.x >> 12) & 0xfffu);
+            a0 = fmaf(v, x00.y, a0);
+            a1 = fmaf(v, x01.y, a1);
+            a2 = fmaf(v, x02.y, a2);
+        }
+        {
+            float v = F12((u.x >> 24) | ((u.y & 0xfu) << 8));
+            a0 = fmaf(v, x00.z, a0);
+            a1 = fmaf(v, x01.z, a1);
+            a2 = fmaf(v, x02.z, a2);
+        }
+        {
+            float v = F12((u.y >> 4) & 0xfffu);
+            a0 = fmaf(v, x00.w, a0);
+            a1 = fmaf(v, x01.w, a1);
+            a2 = fmaf(v, x02.w, a2);
+        }
+        float4 x10 = reinterpret_cast<const float4 *>(i0)[2 * j + 1];
+        float4 x11 = reinterpret_cast<const float4 *>(i1)[2 * j + 1];
+        float4 x12 = reinterpret_cast<const float4 *>(i2)[2 * j + 1];
+        {
+            float v = F12((u.y >> 16) & 0xfffu);
+            a0 = fmaf(v, x10.x, a0);
+            a1 = fmaf(v, x11.x, a1);
+            a2 = fmaf(v, x12.x, a2);
+        }
+        {
+            float v = F12((u.y >> 28) | ((u.z & 0xffu) << 4));
+            a0 = fmaf(v, x10.y, a0);
+            a1 = fmaf(v, x11.y, a1);
+            a2 = fmaf(v, x12.y, a2);
+        }
+        {
+            float v = F12((u.z >> 8) & 0xfffu);
+            a0 = fmaf(v, x10.z, a0);
+            a1 = fmaf(v, x11.z, a1);
+            a2 = fmaf(v, x12.z, a2);
+        }
+        {
+            float v = F12(u.z >> 20);
+            a0 = fmaf(v, x10.w, a0);
+            a1 = fmaf(v, x11.w, a1);
+            a2 = fmaf(v, x12.w, a2);
+        }
+    }
+    for (uint k = xr[r] + lane, k_end = xr[r + 1u]; k < k_end; k += 32u) {
+        uint en = xe[k];
+        uint c = en & 0xffffu;
+        float wv = __uint_as_float(en & 0xffff0000u), st = -__uint_as_float(base << 23);
+        a0 = fmaf(wv, i0[c], a0);
+        a0 = fmaf(st, i0[c], a0);
+        a1 = fmaf(wv, i1[c], a1);
+        a1 = fmaf(st, i1[c], a1);
+        a2 = fmaf(wv, i2[c], a2);
+        a2 = fmaf(st, i2[c], a2);
+    }
+    Scores out = Scores{};
+    out.x = warp_sum(a0);
+    out.y = warp_sum(a1);
+    out.z = warp_sum(a2);
+    return out;
+}
+// slot: which packed table; o: the input's place in a slot's working places
+#define LAST_ROWS (reinterpret_cast<const float *>(ex + ((meets - 1u) & 1u) * kHalf))
+#define FROM_EX(o) ((o) == oA || (o) == oGT || (o) == oACT)
+#define DOTS(slot, r, o, cols)                                                                               \
+    lane_dot12(pk + ptab[3u * (slot)] + (ulong)(r) * ((cols) / 8u * 3u), exrow + ptab[3u * (slot) + 1u],     \
+               exent, r, (uint)ptab[3u * (slot) + 2u], (FROM_EX(o) ? LAST_ROWS : B + (o)), cols, lane,       \
+               FROM_EX(o) ? EXS : kSlot)
+#define DOTT(n, r, o, cols) DOTS(layer * 17u + (n), r, o, cols)
+
+__device__ inline float gelu(float x) {
+    return 0.5f * x * (1.0f + tanhf(0.7978845608028654f * (x + 0.044715f * x * x * x)));
+}
+
+// All blocks are resident. The grid barrier publishes completed rows and KV writes.
+#define MEET                                                                                                 \
+    {                                                                                                        \
+        cooperative_groups::this_grid().sync();                                                              \
+        ++meets;                                                                                             \
+    }
+
+// ** Σ √ ⅟ *   every slot: dst = src sized, times the learned weight
+__device__ inline void size_to(float *B, uint od, uint os, const T *w, float *red, uint tid, uint lane,
+                               uint sg) {
+    for (uint p = 0; p < P; p++) {
+        const float *src = B + p * kSlot + os;
+        float ss = 0.0f;
+        for (uint i = tid; i < kW; i += kThreads)
+            ss += src[i] * src[i];
+        ss = warp_sum(ss);
+        if (lane == 0)
+            red[p * kSG + sg] = ss;
+    }
+    BAR;
+    for (uint p = 0; p < P; p++) {
+        const float *src = B + p * kSlot + os;
+        float *dst = B + p * kSlot + od;
+        float total = 0.0f;
+        for (uint q = 0; q < kSG; q++)
+            total += red[p * kSG + q];
+        float rs = rsqrtf(total / (float)kW + kEps);
+        for (uint i = tid; i < kW; i += kThreads)
+            dst[i] = src[i] * rs * (float)w[i];
+    }
+    BAR;
+}
+// ** Σ √ ⅟ * ++   every slot: x += d sized, times the learned weight; then x times one number
+__device__ inline void size_add(float *B, const float *rows, const T *w, float after, float *red, uint tid,
+                                uint lane, uint sg) {
+    for (uint p = 0; p < P; p++) {
+        const float *d = rows + p * EXS;
+        float ss = 0.0f;
+        for (uint i = tid; i < kW; i += kThreads)
+            ss += d[i] * d[i];
+        ss = warp_sum(ss);
+        if (lane == 0)
+            red[p * kSG + sg] = ss;
+    }
+    BAR;
+    for (uint p = 0; p < P; p++) {
+        const float *d = rows + p * EXS;
+        float *x = B + p * kSlot + oX;
+        float total = 0.0f;
+        for (uint q = 0; q < kSG; q++)
+            total += red[p * kSG + q];
+        float rs = rsqrtf(total / (float)kW + kEps);
+        for (uint i = tid; i < kW; i += kThreads)
+            x[i] = (x[i] + d[i] * rs * (float)w[i]) * after;
+    }
+    BAR;
+}
+
+extern "C" __global__ __launch_bounds__(1024) void lithos_forward(
+    const uint *input_ids, uint *output_ids,
+    const T *w1,      // the small sizing vectors and the layers' own numbers, copied by the runner
+    const T *w2,      // second weight file: the per-layer table and its sizing weight
+    const ulong *lay, // per layer: kind, head width, middle width, K/V source layer, 17 places
+    const ulong *glb,
+    uint *kv, // K plane then V plane: [K/V layer][position][512]
+
+    uint turn_length, uint prompt_length, uint groups, uint *ex, float *scratch,
+    const uint *pk,    // the packed tables
+    const ulong *ptab, // per table: where it starts, where its side list starts, its exponent base
+    const uint *exrow, const uint *exent,
+    const uint *next4, // four likely followers of each single token
+    uint *hist,        // per bundle: the text so far
+    uint *stats,       // passes, right guesses
+    uint guessing,     // 0: never accept a guess (one position a pass, for comparison)
+    const uint *pairs, // followers of the last three and the last two tokens: places of (mark, follower,
+                       // follower, unused)
+
+    const uint *policy) {
+    __shared__ float red[P * kSG];
+    __shared__ uint redi[P * kSG];
+    __shared__ float redl[P * kSG];
+    __shared__ uint ctl[12]; // 0..3 the slots' tokens, 4 which guess was right, 5 the new position, 6 whether
+                             // the following slot was right too, 7 which slot follows (0: none)
+
+    const uint tid = threadIdx.x, lane = tid % 32, sg = tid / 32;
+    const uint g = blockIdx.x, G = groups;
+    const uint s = g * kSG + sg, S = G * kSG;
+
+    float *B = scratch + g * kBundle;
+#define AT(p, o) (B + (p) * kSlot + (o))
+
+    float *KS = B + oAside; // guessed slots' K, kept aside
+    float *VS = KS + kAsidePlane;
+    uint *HI = hist + g * (kMaxPos + 8u);
+    uint *kplane = kv;
+    uint *vplane = kv + kKvLayers * kMaxPos * kKW;
+
+    uint meets = 0, pos = 0;
+
+    if (tid == 0) {
+        uint t0 = input_ids[0];
+        HI[0] = t0;
+        ctl[0] = t0;
+        ctl[1] = (prompt_length > 1u) ? input_ids[1] : next4[4u * t0];
+        ctl[2] = next4[4u * t0 + 1u];
+        ctl[3] = 0u;
+        ctl[7] = 0u;
+        ctl[8] = 0u;
+        if (prompt_length > 2u) {
+            ctl[P - 1u] = input_ids[2];
+            ctl[7] = P - 1u;
+        }
+    }
+    BAR;
+
+    while (pos < turn_length) {
+        uint tk[4] = {ctl[0], ctl[1], ctl[2], ctl[3]};
+        const uint cs = ctl[7]; // the slot that follows slot 1 this pass, or 0
+
+        // # → ⊚   each slot's token row, unpacked from the packed output table
+        {
+            const uint *etab = pk + ptab[3u * 596u];
+            const uint *xr = exrow + ptab[3u * 596u + 1u];
+            const uint base = (uint)ptab[3u * 596u + 2u];
+            for (uint p = 0; p < P; p++) {
+                const uint3 *row = (const uint3 *)(etab + (ulong)tk[p] * (kW / 8u * 3u));
+                float *X = AT(p, oX);
+                for (uint i = tid; i < kW; i += kThreads) {
+                    uint3 u = row[i / 8u];
+                    uint k = i % 8u;
+                    ulong lo = (ulong)u.x | ((ulong)u.y << 32);
+                    uint f = (k < 5u) ? (uint)(lo >> (12u * k)) & 0xfffu
+                                      : (k == 5u ? ((u.y >> 28) | ((u.z & 0xffu) << 4))
+                                                 : ((u.z >> (12u * k - 64u)) & 0xfffu));
+                    float v = F12(f);
+                    for (uint q = xr[tk[p]], q_end = xr[tk[p] + 1u]; q < q_end; q++) {
+                        uint en = exent[q];
+                        if ((en & 0xffffu) == i)
+                            v = __uint_as_float(en & 0xffff0000u);
+                    }
+                    X[i] = v * kSqrtW;
+                }
+            }
+        }
+        BAR;
+
+        // per-layer inputs for all 35 layers:  · ⊚
+        FOR_ROWS(r, kPLI) {
+            Scores v = DOTS(595u, r, oX, kW);
+            if (lane == 0)
+                for (uint p = 0; p < P; p++)
+                    PUT(p, r, v[p] * kInvSqrtW);
+        }
+        MEET;
+        for (uint p = 0; p < P; p++) {
+            float *PLI = AT(p, oPLI);
+            for (uint i = tid; i < kPLI; i += kThreads)
+                PLI[i] = GET(p, i);
+        }
+        BAR;
+        //  ** Σ √ ⅟ *  each layer's 256 sized;  # → ⊚  the table row scaled;  ++ ⊚
+        {
+            const T *nw = w2 + glb[3];
+            for (uint p = 0; p < P; p++) {
+                const T *ple = w2 + glb[1] + (ulong)tk[p] * kPLI;
+                float *PLI = AT(p, oPLI);
+                for (uint l = sg; l < kLayers; l += kSG) {
+                    float ss = 0.0f;
+                    for (uint i = lane; i < kPW; i += 32u) {
+                        float v = PLI[l * kPW + i];
+                        ss += v * v;
+                    }
+                    ss = warp_sum(ss);
+                    float rs = rsqrtf(ss / (float)kPW + kEps);
+                    for (uint i = lane; i < kPW; i += 32u) {
+                        uint o = l * kPW + i;
+                        PLI[o] = (PLI[o] * rs * (float)nw[i] + (float)ple[o] * 16.0f) * 0.7071067811865476f;
+                    }
+                }
+            }
+        }
+        BAR;
+
+        for (uint layer = 0; layer < kLayers; layer++) {
+            const ulong *lr = lay + layer * kLayRow;
+            const uint kind = (uint)lr[0], hw = (uint)lr[1], mid = (uint)lr[2], src = (uint)lr[3];
+            const bool own = (src == layer);
+            const uint qd = kQH * hw;
+#define TAB(n) (w1 + lr[4u + (n)])
+
+            size_to(B, oH, oX, TAB(0), red, tid, lane, sg);
+
+            // Q, and K and V where this layer has its own
+            FOR_ROWS(r, qd) {
+                Scores v = DOTT(1, r, oH, kW);
+                if (lane == 0)
+                    for (uint p = 0; p < P; p++)
+                        PUT(p, r, v[p]);
+            }
+            if (own)
+                FOR_ROWS(r, hw) {
+                    Scores kq = DOTT(3, r, oH, kW);
+                    Scores vq = DOTT(5, r, oH, kW);
+                    if (lane == 0)
+                        for (uint p = 0; p < P; p++) {
+                            PUT(p, 4096u + r, kq[p]);
+                            PUT(p, 4608u + r, vq[p]);
+                        }
+                }
+            MEET;
+            if (g < kQH) {
+                for (uint p = 0; p < P; p++) {
+                    float *Q = AT(p, oQ);
+                    float *KC = AT(p, oK);
+                    float *VC = AT(p, oV);
+                    for (uint i = tid; i < qd; i += kThreads)
+                        Q[i] = GET(p, i);
+                    if (own)
+                        for (uint i = tid; i < hw; i += kThreads) {
+                            KC[i] = GET(p, 4096u + i);
+                            VC[i] = GET(p, 4608u + i);
+                        }
+                }
+                BAR;
+
+                // sizing per head: Q's eight heads with a learned weight, K with one, V with none
+                for (uint head = sg; head < kQH + 2u; head += kSG)
+                    for (uint p = 0; p < P; p++) {
+                        float *v =
+                            (head < kQH) ? (AT(p, oQ) + head * hw) : (head == kQH ? AT(p, oK) : AT(p, oV));
+                        if (head < kQH || own) {
+                            float ss = 0.0f;
+                            for (uint i = lane; i < hw; i += 32u)
+                                ss += v[i] * v[i];
+                            ss = warp_sum(ss);
+                            float rs = rsqrtf(ss / (float)hw + kEps);
+                            const T *nw = (head < kQH) ? TAB(2) : TAB(4);
+                            for (uint i = lane; i < hw; i += 32u)
+                                v[i] = v[i] * rs * ((head <= kQH) ? (float)nw[i] : 1.0f);
+                        }
+                    }
+                BAR;
+
+                // ⊙ θ   slot 0 at this position, the guessed slots at the next
+                {
+                    const uint hh = hw / 2u;
+                    const uint rotated = (kind == 1u) ? (hw / 8u) : hh;
+                    const float base = (kind == 1u) ? 1000000.0f : 10000.0f;
+                    for (uint idx = tid; idx < (kQH + 1u) * hh; idx += kThreads) {
+                        uint h = idx / hh, i = idx % hh;
+                        if (h == kQH && !own)
+                            continue;
+                        if (i >= rotated)
+                            continue;
+                        float inv = 1.0f / powf(base, (float)(2u * i) / (float)hw);
+                        for (uint p = 0; p < P; p++) {
+                            float *v = (h < kQH) ? (AT(p, oQ) + h * hw) : AT(p, oK);
+                            float ang = (float)(pos + OFF(p)) * inv;
+                            float c = cosf(ang), sn = sinf(ang);
+                            float a0 = v[i], b0 = v[i + hh];
+                            v[i] = a0 * c - b0 * sn;
+                            v[i + hh] = b0 * c + a0 * sn;
+                        }
+                    }
+                }
+                BAR;
+
+                // slot 0's K and V into the one cache, through the shared KV buffer; the guessed slots' kept
+                // aside by each bundle
+                if (own) {
+                    if (g == 0u) {
+                        uint base = (layer * kMaxPos + pos) * kKW;
+                        const float *KC = AT(0u, oK);
+                        const float *VC = AT(0u, oV);
+                        for (uint i = tid; i < hw; i += kThreads) {
+                            kplane[base + i] = __float_as_uint(KC[i]);
+                            vplane[base + i] = __float_as_uint(VC[i]);
+                        }
+                    }
+                    for (uint p = 1; p < P; p++) {
+                        const float *KC = AT(p, oK);
+                        const float *VC = AT(p, oV);
+                        uint a = (layer * kNS + p) * kKW;
+                        for (uint i = tid; i < hw; i += kThreads) {
+                            KS[a + i] = KC[i];
+                            VS[a + i] = VC[i];
+                        }
+                    }
+                }
+            }
+            MEET;
+
+            // △ - ^ Σ ⅟ *   eight heads, all reading the one K and V; sliding layers look back 512.
+            // A head belongs to one bundle; its warps interleave positions and keep a
+            // running softmax per slot; the shares are joined. A guessed slot stands one position on:
+            // it looks at everything slot 0 looks at (less the oldest, when the window is full) and at
+            // itself.
+            for (uint h = g; h < kQH; h += G) {
+                const uint per = hw / 32u; // head values per lane: 8 or 16
+                const uint t0 = (kind == 0u && pos + 1u > kWindow) ? (pos + 1u - kWindow) : 0u;
+                uint t0p[4]; // the oldest position each slot looks at
+                for (uint p = 0; p < 4u; p++)
+                    t0p[p] = (kind == 0u && pos + OFF(p) + 1u > kWindow) ? (pos + OFF(p) + 1u - kWindow) : 0u;
+                float qv[3][16], acc[3][16];
+                float mx[3], l[3];
+                for (uint p = 0; p < P; p++) {
+                    const float *Q = AT(p, oQ);
+                    for (uint m = 0; m < per; m++) {
+                        qv[p][m] = Q[h * hw + lane + 32u * m];
+                        acc[p][m] = 0.0f;
+                    }
+                    mx[p] = -INFINITY;
+                    l[p] = 0.0f;
+                }
+                for (uint t = t0 + sg; t <= pos; t += kSG) {
+                    uint base = (src * kMaxPos + t) * kKW + lane;
+                    float dd[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+                    for (uint m = 0; m < per; m++) {
+                        float kk = __uint_as_float(kplane[base + 32u * m]);
+                        for (uint p = 0; p < P; p++)
+                            dd[p] += qv[p][m] * kk;
+                    }
+                    float corr[3], pr[3];
+                    for (uint p = 0; p < P; p++) {
+                        float score = warp_sum(dd[p]);
+                        bool on = (t >= t0p[p]);
+                        float m_new = on ? max(mx[p], score) : mx[p];
+                        corr[p] = expf(mx[p] - m_new);
+                        pr[p] = on ? expf(score - m_new) : 0.0f;
+                        if (mx[p] == -INFINITY && !on)
+                            corr[p] = 1.0f;
+                        l[p] = l[p] * corr[p] + pr[p];
+                        mx[p] = m_new;
+                    }
+                    for (uint m = 0; m < per; m++) {
+                        float vv = __uint_as_float(vplane[base + 32u * m]);
+                        for (uint p = 0; p < P; p++)
+                            acc[p][m] = acc[p][m] * corr[p] + pr[p] * vv;
+                    }
+                }
+                // the guessed slot looks at itself; slot 3, two positions on, first at slot 1, which stands
+                // between
+                if (sg == 0u)
+                    for (uint p = 1; p < P; p++)
+                        for (uint via = (p == cs ? 1u : p); via <= p; via += (p - via > 0u ? p - via : 1u)) {
+                            uint a = (src * kNS + via) * kKW + lane;
+                            float dd = 0.0f;
+                            for (uint m = 0; m < per; m++)
+                                dd += qv[p][m] * KS[a + 32u * m];
+                            float score = warp_sum(dd);
+                            float m_new = max(mx[p], score);
+                            float corr = expf(mx[p] - m_new), pr = expf(score - m_new);
+                            l[p] = l[p] * corr + pr;
+                            for (uint m = 0; m < per; m++)
+                                acc[p][m] = acc[p][m] * corr + pr * VS[a + 32u * m];
+                            mx[p] = m_new;
+                        }
+                // The join. Every lane group has its largest score in red; each rescales its own share to
+                // the largest of all and puts it down; then each thread adds up one value of the head across
+                // the warp shares. (One lane group joining all 32 shares by itself was most of the time
+                // between the tables: 1.9 ms a pass for one slot, 5.9 for three.)
+                if (lane == 0)
+                    for (uint p = 0; p < P; p++)
+                        red[p * kSG + sg] = mx[p];
+                BAR;
+                for (uint p = 0; p < P; p++) {
+                    float *PART = AT(p, oPART);
+                    float M = -INFINITY;
+                    for (uint q = 0; q < kSG; q++)
+                        M = max(M, red[p * kSG + q]);
+                    float f = (l[p] > 0.0f) ? expf(mx[p] - M) : 0.0f;
+                    for (uint m = 0; m < per; m++)
+                        PART[sg * kKW + lane + 32u * m] = acc[p][m] * f;
+                    if (lane == 0)
+                        redl[p * kSG + sg] = l[p] * f;
+                }
+                BAR;
+                for (uint dim = tid; dim < hw; dim += kThreads)
+                    for (uint p = 0; p < P; p++) {
+                        const float *PART = AT(p, oPART);
+                        float Lsum = 0.0f, sum = 0.0f;
+                        for (uint q = 0; q < kSG; q++) {
+                            Lsum += redl[p * kSG + q];
+                            sum += PART[q * kKW + dim];
+                        }
+                        PUT(p, h * hw + dim, sum / Lsum);
+                    }
+                BAR;
+            }
+            MEET;
+
+            // ·  ** Σ √ ⅟ *  ++
+            FOR_ROWS(r, kW) {
+                Scores v = DOTT(6, r, oA, qd);
+                if (lane == 0)
+                    for (uint p = 0; p < P; p++)
+                        PUT(p, r, v[p]);
+            }
+            MEET;
+            size_add(B, LAST_ROWS, TAB(7), 1.0f, red, tid, lane, sg);
+
+            // ** Σ √ ⅟ *  · · ⊚
+            size_to(B, oH, oX, TAB(8), red, tid, lane, sg);
+            FOR_ROWS(r, mid) {
+                Scores gv = DOTT(9, r, oH, kW);
+                Scores uv = DOTT(10, r, oH, kW);
+                if (lane == 0)
+                    for (uint p = 0; p < P; p++)
+                        PUT(p, r, gelu(gv[p]) * uv[p]);
+            }
+            MEET;
+
+            // ·  ** Σ √ ⅟ *  ++
+            FOR_ROWS(r, kW) {
+                Scores v = DOTT(11, r, oACT, mid);
+                if (lane == 0)
+                    for (uint p = 0; p < P; p++)
+                        PUT(p, r, v[p]);
+            }
+            MEET;
+            size_add(B, LAST_ROWS, TAB(12), 1.0f, red, tid, lane, sg);
+
+            // per-layer input:  · ⊚ *
+            FOR_ROWS(r, kPW) {
+                Scores gv = DOTT(13, r, oX, kW);
+                if (lane == 0)
+                    for (uint p = 0; p < P; p++)
+                        PUT(p, r, gelu(gv[p]) * AT(p, oPLI)[layer * kPW + r]);
+            }
+            MEET;
+            //  ·  ** Σ √ ⅟ *  ++   then  *  the layer's own number
+            FOR_ROWS(r, kW) {
+                Scores v = DOTT(14, r, oGT, kPW);
+                if (lane == 0)
+                    for (uint p = 0; p < P; p++)
+                        PUT(p, r, v[p]);
+            }
+            MEET;
+            size_add(B, LAST_ROWS, TAB(15), (float)TAB(16)[0], red, tid, lane, sg);
+#undef TAB
+        }
+
+        // ** Σ √ ⅟ *  · △ #   each slot's best row
+        size_to(B, oH, oX, w1 + glb[4], red, tid, lane, sg);
+        {
+            float best[4] = {-INFINITY, -INFINITY, -INFINITY, -INFINITY};
+            uint bi[4] = {0u, 0u, 0u, 0u};
+            FOR_ROWS(r, kVocab) {
+                Scores v = DOTS(596u, r, oH, kW);
+                for (uint p = 0; p < P; p++)
+                    if (v[p] > best[p]) {
+                        best[p] = v[p];
+                        bi[p] = r;
+                    }
+            }
+            if (lane == 0)
+                for (uint p = 0; p < P; p++) {
+                    red[p * kSG + sg] = best[p];
+                    redi[p * kSG + sg] = bi[p];
+                }
+            BAR;
+            if (tid == 0)
+                for (uint p = 0; p < P; p++) {
+                    float bv = red[p * kSG];
+                    uint bb = redi[p * kSG];
+                    for (uint i = 1; i < kSG; i++) {
+                        float v = red[p * kSG + i];
+                        uint vi = redi[p * kSG + i];
+                        if (v > bv || (v == bv && vi < bb)) {
+                            bv = v;
+                            bb = vi;
+                        }
+                    }
+                    ex[EBEST + p * (2u * G) + g] = __float_as_uint(bv);
+                    ex[EBEST + p * (2u * G) + G + g] = bb;
+                }
+        }
+        MEET;
+
+        // △ # ←  every bundle works out the same answers and the same next step for itself
+        if (tid == 0) {
+            uint ans[4] = {0u, 0u, 0u, 0u};
+            for (uint p = 0; p < P; p++) {
+                float bv = __uint_as_float(ex[EBEST + p * (2u * G)]);
+                uint bb = ex[EBEST + p * (2u * G) + G];
+                for (uint i = 1; i < G; i++) {
+                    float v = __uint_as_float(ex[EBEST + p * (2u * G) + i]);
+                    uint vi = ex[EBEST + p * (2u * G) + G + i];
+                    if (v > bv || (v == bv && vi < bb)) {
+                        bv = v;
+                        bb = vi;
+                    }
+                }
+                ans[p] = bb;
+            }
+            uint t1 = ans[0]; // what the model says follows position pos
+            if (g == 0)
+                output_ids[pos] = t1;
+            uint next =
+                (pos + 1u < prompt_length) ? input_ids[pos + 1u] : t1; // what is actually fed at pos + 1
+            // what the slots of a wrong guess said last pass, against what truly came (counted only)
+            if (g == 0 && ctl[8] != 0u && pos + 1u >= prompt_length) {
+                stats[3] += 1u;
+                if (ctl[9] == t1)
+                    stats[2] += 1u;
+                else if (ctl[8] > 1u && ctl[10] == t1)
+                    stats[4] += 1u;
+            }
+            uint right = 0u, chain = 0u;
+            if (guessing != 0u && pos + 1u < turn_length)
+                for (uint p = 1; p < P; p++)
+                    if (right == 0u && p != cs && tk[p] == next)
+                        right = p;
+            uint newpos = pos + 1u;
+            HI[pos + 1u] = next;
+            if (right != 0u) {
+                uint t2 = ans[right]; // what the model says follows position pos + 1
+                if (g == 0)
+                    output_ids[pos + 1u] = t2;
+                next = (pos + 2u < prompt_length) ? input_ids[pos + 2u] : t2;
+                newpos = pos + 2u;
+                HI[pos + 2u] = next;
+                // the following slot stood two positions on, behind slot 1's guess: right too when the token
+                // fed there is its own
+                if (cs != 0u && right == 1u && pos + 2u < turn_length && tk[cs] == next) {
+                    uint t3 = ans[cs];
+                    if (g == 0)
+                        output_ids[pos + 2u] = t3;
+                    next = (pos + 3u < prompt_length) ? input_ids[pos + 3u] : t3;
+                    newpos = pos + 3u;
+                    chain = 1u;
+                    HI[pos + 3u] = next;
+                }
+            }
+            if (g == 0) {
+                stats[0] += 1u;
+                stats[1] += (right != 0u) ? 1u + chain : 0u;
+            }
+            // Guesses for the pass to come: they read no weights. Two for the next position (round 0); then,
+            // taking the first of them as said, one for the position after it (round 1). A guess has a
+            // source: 0 the prompt (known), 1 2 3 what followed the same last three, two, one tokens earlier
+            // in this text, 4 5 the table's followers of the last three, the last two, 6 the followers of the
+            // last token. They are tried in the order 0 1 2 4 3 5 6.
+            uint gs[2] = {0u, 0u}, gsrc[2] = {6u, 6u}, fol = 0u, fsrc = 6u;
+            for (uint round = 0; round < 2u; round++) {
+                uint np_ = newpos + round, last = (round == 0u) ? next : gs[0];
+                if (round == 1u)
+                    HI[np_] = last; // only for the search below; the true token is written next pass
+                uint cand[12], csrc[12];
+                uint n = 0;
+                if (np_ + 1u < prompt_length) {
+                    cand[n] = input_ids[np_ + 1u];
+                    csrc[n++] = 0u;
+                }
+                uint found = 0xffffffffu, fk = 0u;
+                for (uint k = 3; k >= 1u && found == 0xffffffffu; k--) {
+                    if (np_ + 1u <= k)
+                        continue;
+                    for (int i = (int)np_ - (int)k; i >= 0 && found == 0xffffffffu; i--) {
+                        bool same = true;
+                        for (uint j = 0; j < k; j++)
+                            same = same && (HI[(uint)i + j] == HI[np_ + 1u - k + j]);
+                        if (same) {
+                            found = HI[(uint)i + k];
+                            fk = k;
+                        }
+                    }
+                }
+                // the table: a place found by a hash of the tokens and recognised by 14 bits of a second
+                // hash. (A false match only costs a wrong guess; no guess can change the text.)
+                uint tf[2][2];
+                bool th[2] = {false, false};
+                for (uint k = 3u; k >= 2u; k--) {
+                    if (np_ + 1u < k)
+                        continue;
+                    uint a = HI[np_ + 1u - k], b = HI[np_ + 2u - k], c = (k == 3u) ? last : 0u;
+                    uint h = (a * 0x9E3779B1u) ^ (b * 0x85EBCA6Bu);
+                    uint chk = a * 0x165667B1u + b * 0xD3A2646Cu + k;
+                    if (k == 3u) {
+                        h ^= (c * 0xC2B2AE35u) ^ 0x27D4EB2Fu;
+                        chk += c * 0xFD7046C5u;
+                    }
+                    chk >>= 18u;
+                    h &= kCtxMask;
+                    for (uint probe = 0; probe < 32u; probe++) {
+                        uint k0 = pairs[4u * h];
+                        if (k0 == 0xffffffffu)
+                            break;
+                        if (k0 == chk) {
+                            tf[3u - k][0] = pairs[4u * h + 1u];
+                            tf[3u - k][1] = pairs[4u * h + 2u];
+                            th[3u - k] = true;
+                            break;
+                        }
+                        h = (h + 1u) & kCtxMask;
+                    }
+                }
+                if (found != 0xffffffffu && fk >= 2u) {
+                    cand[n] = found;
+                    csrc[n++] = 4u - fk;
+                }
+                if (th[0]) {
+                    cand[n] = tf[0][0];
+                    csrc[n++] = 4u;
+                    cand[n] = tf[0][1];
+                    csrc[n++] = 4u;
+                }
+                if (found != 0xffffffffu && fk == 1u) {
+                    cand[n] = found;
+                    csrc[n++] = 3u;
+                }
+                if (th[1]) {
+                    cand[n] = tf[1][0];
+                    csrc[n++] = 5u;
+                    cand[n] = tf[1][1];
+                    csrc[n++] = 5u;
+                }
+                for (uint j = 0; j < 4u; j++) {
+                    cand[n] = next4[4u * last + j];
+                    csrc[n++] = 6u;
+                }
+                if (round == 0u) {
+                    uint chosen = 0;
+                    gs[0] = cand[0];
+                    gs[1] = cand[0];
+                    for (uint j = 0; j < n && chosen < 2u; j++) {
+                        bool dup = false;
+                        for (uint q = 0; q < chosen; q++)
+                            dup = dup || (gs[q] == cand[j]);
+                        if (!dup) {
+                            gs[chosen] = cand[j];
+                            gsrc[chosen] = csrc[j];
+                            chosen++;
+                        }
+                    }
+                } else {
+                    fol = cand[0];
+                    fsrc = csrc[0];
+                }
+            }
+
+            // The policy chooses a second proposal or a follower of the first proposal.
+            uint ncs = 0u;
+            ctl[1] = gs[0];
+            ctl[2] = gs[1];
+            if (gsrc[0] == 0u || policy[(gsrc[0] * 7u + gsrc[1]) * 7u + fsrc] != 0u) {
+                ctl[2] = fol;
+                ncs = 2u;
+            }
+            ctl[8] = (right == 0u) ? ((cs == 0u) ? 2u : 1u) : 0u;
+            ctl[9] = ans[1];
+            ctl[10] = ans[2];
+            ctl[0] = next;
+            ctl[4] = right;
+            ctl[5] = newpos;
+            ctl[6] = chain;
+            ctl[7] = ncs;
+        }
+        BAR;
+        // a right guess: its K and V, kept aside, go into the cache at the position it stood for
+        uint right = ctl[4];
+        if (right != 0u && g == 0u)
+            for (uint step = 0; step <= ctl[6]; step++) {
+                uint from = (step == 0u) ? right : cs;
+                for (uint kl = 0; kl < kKvLayers; kl++) {
+                    uint dst = (kl * kMaxPos + pos + 1u + step) * kKW;
+                    uint a = (kl * kNS + from) * kKW;
+                    for (uint i = tid; i < kKW; i += kThreads) {
+                        kplane[dst + i] = __float_as_uint(KS[a + i]);
+                        vplane[dst + i] = __float_as_uint(VS[a + i]);
+                    }
+                }
+            }
+        pos = ctl[5];
+        BAR;
+    }
+}

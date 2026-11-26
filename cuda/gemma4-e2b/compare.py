@@ -1,0 +1,124 @@
+"""Time one unbatched request at a time with identical pretokenized prompts."""
+
+import argparse
+import json
+import time
+from pathlib import Path
+from urllib.request import Request, urlopen
+
+TRIAL = Path(__file__).resolve().parents[2] / "reference/gemma4-e2b"
+
+
+def make_runner(args, backend):
+    if backend == "lithos":
+        from run import Gemma
+
+        model = Gemma(args.data.resolve())
+        return lambda ids, count: model.run(ids, count)["tokens"]
+    if backend == "llama.cpp":
+
+        def llama(ids, count):
+            request = {
+                "prompt": ids,
+                "n_predict": count,
+                "temperature": 0,
+                "ignore_eos": True,
+                "return_tokens": True,
+                "cache_prompt": False,
+                "stream": False,
+            }
+            body = json.dumps(request).encode()
+            endpoint = Request(
+                args.url + "/completion",
+                data=body,
+                headers={"Content-Type": "application/json"},
+            )
+            with urlopen(endpoint, timeout=180) as response:
+                return json.load(response)["tokens"]
+
+        return llama
+    from vllm import LLM, SamplingParams
+
+    engine = LLM(
+        model=str(args.data.resolve() / "google"),
+        dtype="bfloat16",
+        max_model_len=2048,
+        max_num_seqs=1,
+        enable_prefix_caching=False,
+        language_model_only=True,
+        speculative_config={
+            "method": "ngram_gpu",
+            "num_speculative_tokens": 2,
+            "prompt_lookup_min": 1,
+            "prompt_lookup_max": 3,
+        }
+        if backend == "vllm-ngram"
+        else None,
+        gpu_memory_utilization=0.45 if args.backend == "paired" else 0.8,
+        kv_cache_memory_bytes=(256 << 20) if args.backend == "paired" else None,
+    )
+
+    def generate(ids, count):
+        params = SamplingParams(
+            temperature=0, max_tokens=count, ignore_eos=True, detokenize=False
+        )
+        result = engine.generate([{"prompt_token_ids": ids}], params, use_tqdm=False)
+        return list(result[0].outputs[0].token_ids)
+
+    return generate
+
+
+def timed(generate, ids, count):
+    start = time.perf_counter()
+    tokens = generate(ids, count)
+    elapsed = time.perf_counter() - start
+    if len(tokens) != count:
+        raise RuntimeError(f"Requested {count} tokens, received {len(tokens)}")
+    return tokens, elapsed
+
+
+if __name__ == "__main__":
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument(
+        "backend", choices=["lithos", "llama.cpp", "vllm", "vllm-ngram", "paired"]
+    )
+    parser.add_argument("data", type=Path)
+    parser.add_argument("output", type=Path)
+    parser.add_argument("--url", default="http://127.0.0.1:17483")
+    parser.add_argument("--rounds", type=int, default=3)
+    args = parser.parse_args()
+    if args.rounds < 1:
+        parser.error("--rounds must be positive")
+    backends = ["vllm", "lithos"] if args.backend == "paired" else [args.backend]
+    runners = {name: make_runner(args, name) for name in backends}
+    receipts = TRIAL / "receipts"
+    sets = [
+        ("ref", TRIAL / "reference.json"),
+        ("fresh", receipts / "fresh.json"),
+        ("fresh2", receipts / "v2/fresh2.json"),
+    ]
+    warmup = json.loads(sets[0][1].read_text())[0]["prompt_ids"]
+    for runner in runners.values():
+        timed(runner, warmup, 120)
+    with args.output.open("x", buffering=1) as out:
+        for repeat in range(args.rounds):
+            for name, path in sets:
+                for i, example in enumerate(json.loads(path.read_text())):
+                    ids = example["prompt_ids"]
+                    order = backends if (repeat + i) % 2 == 0 else backends[::-1]
+                    for backend in order:
+                        runner = runners[backend]
+                        _, first_s = timed(runner, ids, 1)
+                        tokens, full_s = timed(runner, ids, 120)
+                        row = {
+                            "backend": backend,
+                            "set": name,
+                            "prompt": i,
+                            "round": repeat + 1,
+                            "first_s": first_s,
+                            "full_s": full_s,
+                            "decode_tps": 119 / (full_s - first_s),
+                            "full_tps": 120 / full_s,
+                            "tokens": tokens,
+                        }
+                        print(json.dumps(row), file=out)
