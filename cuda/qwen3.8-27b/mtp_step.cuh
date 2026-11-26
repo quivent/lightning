@@ -56,7 +56,7 @@ for (uint step = 0; step < 2; ++step) {
     float high = -INFINITY;
     uint id = 0;
     ROWS(r, vocab) {
-        auto v = dot_one(packed_row(pk, desc, xr, 641, r, hidden), xe, r, h, hidden, lane, hidden);
+        auto v = target_head(r);
         if (v[src] > high) {
             high = v[src];
             id = r;

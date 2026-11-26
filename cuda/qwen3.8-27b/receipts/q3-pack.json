@@ -1,0 +1,15 @@
+{
+  "format": "Q3 groups of 128 with one BF16 outlier",
+  "matrices": 498,
+  "values": 26895998464,
+  "device": "NVIDIA GeForce RTX 5090",
+  "sampled_values": 1019904,
+  "sampled_relative_rms_error": 0.16934448168266908,
+  "bytes": {
+    "codes.bin": 10085007360,
+    "layout.json": 131542,
+    "outliers.bin": 840417280,
+    "scales.bin": 420208640,
+    "small.bin": 5291008
+  }
+}

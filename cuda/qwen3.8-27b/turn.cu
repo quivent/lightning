@@ -1,4 +1,7 @@
 #include "../gemma4-e2b/packed_dot.cuh"
+#ifdef QWEN_THREE_BIT
+#include "q3/project.cuh"
+#endif
 #include <cuda/atomic>
 #include <cuda_bf16.h>
 
@@ -75,6 +78,11 @@ __device__ uint propose(const uint *history, uint pos, const uint *bank, const u
 
 __device__ float embed(const uint *pack, const ulong *d, const uint *offsets, const uint *entries, uint token,
                        uint i) {
+#ifdef QWEN_THREE_BIT
+    ulong group = (ulong)token * (hidden / 128) + i / 128, meta = d[1] + group;
+    return q3::decode(pack + d[0] + group * 12, reinterpret_cast<const __half *>(offsets)[meta],
+                      entries[meta], i % 128);
+#else
     const uint *row = pack + d[0] + (ulong)token * (hidden / 8) * 3 + (i / 8) * 3;
     uint bit = i % 8 * 12, word = bit / 32, shift = bit % 32;
     uint v = row[word] >> shift;
@@ -85,6 +93,7 @@ __device__ float embed(const uint *pack, const ulong *d, const uint *offsets, co
         if ((entries[j] & 65535) == i)
             return __uint_as_float(entries[j] & 0xffff0000u);
     return x;
+#endif
 }
 
 __global__ __launch_bounds__(1024) void turn(const ulong *bindings, const uint *ids, uint length, uint count,
@@ -111,6 +120,13 @@ __global__ __launch_bounds__(1024) void turn(const ulong *bindings, const uint *
         }
     }
     __syncthreads();
+    auto target_head = [&](uint r) {
+#ifdef QWEN_THREE_BIT
+        return three_bit_project(pk, desc + 641 * 3, xr, xe, r, h, hidden, lane, hidden);
+#else
+        return dot_one(packed_row(pk, desc, xr, 641, r, hidden), xe, r, h, hidden, lane, hidden);
+#endif
+    };
     while (pos < end) {
         for (uint p = 0; p < 3; ++p)
             for (uint i = tid; i < hidden; i += 1024)
@@ -147,6 +163,11 @@ __global__ __launch_bounds__(1024) void turn(const ulong *bindings, const uint *
                 entries = (const uint *)bindings[16];
 #endif
             auto project = [&](uint role, uint r, const float *in, uint n, uint step) {
+#ifdef QWEN_THREE_BIT
+                if (!draft)
+                    return three_bit_project(pk, desc + 3 * (l * matrix_roles + role), xr, xe, r, in, n, lane,
+                                             step);
+#endif
                 return dot_one(row(role, r, n), entries, r, in, n, lane, step);
             };
             auto put = [&](float *out, uint at, Scores v) {
@@ -327,9 +348,17 @@ __global__ __launch_bounds__(1024) void turn(const ulong *bindings, const uint *
             __syncthreads();
             norm(x, h, sw(PostNorm), red, tid);
             ROWS(r, ff) {
-                PackedRow tables[] = {row(Gate, r, hidden), row(Up, r, hidden)};
                 Scores vals[2]{};
-                dot_rows(tables, entries, r, h, hidden, lane, hidden, vals);
+#ifdef QWEN_THREE_BIT
+                if (!draft) {
+                    vals[0] = project(Gate, r, h, hidden, hidden);
+                    vals[1] = project(Up, r, h, hidden, hidden);
+                } else
+#endif
+                {
+                    PackedRow tables[] = {row(Gate, r, hidden), row(Up, r, hidden)};
+                    dot_rows(tables, entries, r, h, hidden, lane, hidden, vals);
+                }
                 if (!lane)
                     for (uint p = 0; p < 3; ++p)
                         b[p * stride + r] = silu(vals[0][p]) * vals[1][p];
@@ -349,7 +378,7 @@ __global__ __launch_bounds__(1024) void turn(const ulong *bindings, const uint *
             float best[3] = {-INFINITY, -INFINITY, -INFINITY};
             uint ids_best[3] = {};
             ROWS(r, vocab) {
-                auto t = dot_one(packed_row(pk, desc, xr, 641, r, hidden), xe, r, h, hidden, lane, hidden);
+                auto t = target_head(r);
                 for (uint p = 0; p < 3; ++p)
                     if (t[p] > best[p]) {
                         best[p] = t[p];

@@ -11,7 +11,7 @@ import torch
 
 
 class Qwen:
-    def __init__(self, data, groups=None, native_mtp=False):
+    def __init__(self, data, groups=None, native_mtp=False, three_bit=False):
         self.data = data
         self.groups = groups or min(
             160, torch.cuda.get_device_properties(0).multi_processor_count
@@ -22,14 +22,17 @@ class Qwen:
             <= torch.cuda.get_device_properties(0).multi_processor_count
         ):
             raise ValueError("Invalid grid size")
-        pack = data / "pack"
+        pack = data / ("q3-pack" if three_bit else "pack")
         spec = json.loads((pack / "layout.json").read_text())
         mat = np.zeros((642, 3), np.uint64)
         small = np.zeros((64, 9), np.uint64)
 
         def matrix(slot, key):
             r = spec[key]
-            mat[slot] = r["packed_word"], r["exception_row"], r["exponent_base"]
+            if "group_offset" in r:
+                mat[slot] = r["packed_word"], r["group_offset"], 0
+            else:
+                mat[slot] = r["packed_word"], r["exception_row"], r["exponent_base"]
 
         for l in range(64):
             prefix = f"model.language_model.layers.{l}."
@@ -95,10 +98,20 @@ class Qwen:
         def empty(n):
             return torch.empty(n, device="cuda", dtype=torch.float32)
 
-        self.buffers = [
-            upload(pack / name, np.uint32)
-            for name in ("packed.bin", "exrow.bin", "exent.bin")
-        ]
+        files = (
+            (
+                ("codes.bin", np.uint32),
+                ("scales.bin", np.uint16),
+                ("outliers.bin", np.uint32),
+            )
+            if three_bit
+            else (
+                ("packed.bin", np.uint32),
+                ("exrow.bin", np.uint32),
+                ("exent.bin", np.uint32),
+            )
+        )
+        self.buffers = [upload(pack / name, dtype) for name, dtype in files]
         self.buffers += [
             torch.from_numpy(mat).cuda(),
             torch.from_numpy(sm).cuda(),
@@ -157,9 +170,12 @@ class Qwen:
         self.bindings = torch.tensor(
             [t.data_ptr() for t in self.buffers], device="cuda", dtype=torch.uint64
         )
-        self.lib = ctypes.CDLL(
-            str((data / ("qwen-mtp.so" if native_mtp else "qwen-turn.so")).resolve())
+        kernel_name = (
+            ("qwen-q3-mtp.so" if native_mtp else "qwen-q3.so")
+            if three_bit
+            else ("qwen-mtp.so" if native_mtp else "qwen-turn.so")
         )
+        self.lib = ctypes.CDLL(str((data / kernel_name).resolve()))
         ptr = ctypes.c_void_p
         u = ctypes.c_uint
         self.lib.run_turn.argtypes = [ptr, ptr, u, u, u, ptr, ptr, u, ptr]
@@ -205,12 +221,13 @@ def main():
     p.add_argument("output", type=Path, nargs="?")
     p.add_argument("--rounds", type=int, default=1)
     p.add_argument("--mtp", action="store_true")
+    p.add_argument("--three-bit", action="store_true")
     p.add_argument("--ids", nargs="+", type=int, help="Generate from these input IDs")
     p.add_argument("--count", type=int, default=120)
     args = p.parse_args()
     d = args.data.resolve()
     if args.ids:
-        model = Qwen(d, native_mtp=args.mtp)
+        model = Qwen(d, native_mtp=args.mtp, three_bit=args.three_bit)
         tokens, passes, accepted = model.run(args.ids, args.count)
         print(json.dumps({"tokens": tokens, "passes": passes, "accepted": accepted}))
         return
@@ -221,7 +238,7 @@ def main():
         for path in [d / "baseline.jsonl", d / "additional.jsonl"]
         for line in path.read_text().splitlines()
     ]
-    m = Qwen(d, native_mtp=args.mtp)
+    m = Qwen(d, native_mtp=args.mtp, three_bit=args.three_bit)
     warm = m.run(rows[0]["prompt_ids"], 12)
     plain = m.run(rows[0]["prompt_ids"], 12, False)
     if warm[0] != plain[0]:
