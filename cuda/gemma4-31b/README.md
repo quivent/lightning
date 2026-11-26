@@ -168,3 +168,29 @@ python "$Q/compare.py" lithos "$D" "$D/lightning.jsonl" --model 31b --assistant-
   --nvfp4 "$D/google/model.safetensors" --rounds 1 "${suite[@]}"
 python "$L/check.py" "$D" "$D/lightning.jsonl" --nvfp4 "$D/google/model.safetensors" "${suite[@]}"
 ```
+
+### Four verifier slots
+
+The optional four-slot kernel verifies the current input and three sequential proposals in one target pass. The first two proposals come from Google's assistant. For the third, choose the prompt-history and follower lookup or a third assistant step. Build both variants alongside the original cubin, using the same checkpoints, follower tables and prompt suite defined above.
+
+```bash
+for mode in history assistant; do
+  flags=(-DLIGHTNING_FOUR_SLOT)
+  if [[ $mode == assistant ]]; then flags+=(-DLIGHTNING_THIRD_ASSISTANT); fi
+  nvcc -O3 -arch=sm_120a -DLIGHTNING_GEMMA_31B -DLIGHTNING_GEMMA_ASSISTANT \
+    -DLIGHTNING_GEMMA_NVFP4 -DLIGHTNING_SKIP_PROMPT_HEAD "${flags[@]}" \
+    -cubin "$Q/kernel.cu" -o "$D/nvfp4-tiled-$mode.cubin"
+  python "$Q/compare.py" lithos "$D" "$D/lightning-$mode.jsonl" --model 31b --rounds 1 \
+    --assistant-dir "$D/assistant" --nvfp4 "$D/google/model.safetensors" --extra-proposal "$mode" "${suite[@]}"
+  python "$L/check.py" "$D" "$D/lightning-$mode.jsonl" --nvfp4 "$D/google/model.safetensors" \
+    --extra-proposal "$mode" "${suite[@]}"
+done
+python "$L/check_nvfp4.py" "$D/google/model.safetensors" --slots 4
+```
+
+In the vLLM environment, run the three-proposal baseline against the same files. [Results and per-prompt measurements](RESULTS.md#four-verifier-slots-on-rtx-5090)
+
+```bash
+python "$Q/compare.py" vllm-mtp "$D" "$D/vllm-three.jsonl" --model 31b --rounds 1 \
+  --assistant-dir "$D/assistant" --extra-proposal assistant "${suite[@]}"
+```

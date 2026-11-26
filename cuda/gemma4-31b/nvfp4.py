@@ -130,4 +130,6 @@ def bind_nvfp4(model, checkpoint):
     model.layout = cp.asarray(layout)
     model.globals = cp.asarray([0, 0, 0, 0, final], dtype=cp.uint64)
     model.pack = [embedding, cp.asarray(matrices.view(np.uint8)), small, small]
-    model.nv_inputs = cp.empty(model.groups * 3 * (21504 // 2 + 21504 // 16), cp.uint8)
+    model.nv_inputs = cp.empty(
+        model.groups * model.slots * (21504 // 2 + 21504 // 16), cp.uint8
+    )

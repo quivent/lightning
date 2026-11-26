@@ -2,9 +2,14 @@
 if (guessing && ctl[5] >= prompt_length && ctl[5] < turn_length) {
     MEET;
     uint draft_id = ctl[0], newpos = ctl[5];
-    uint source_slot = ctl[6] ? cs : ctl[4];
+    uint source_slot = ctl[6] == 2 ? 3 : (ctl[6] ? cs : ctl[4]);
     float *input = draft_work, *projected = input + 10752, *temp = projected + 16384, *query = temp + 16384;
-    for (uint step = 0; step < 2 && newpos + 1 + step < turn_length; ++step) {
+#ifdef LIGHTNING_THIRD_ASSISTANT
+    constexpr uint draft_steps = 3;
+#else
+    constexpr uint draft_steps = 2;
+#endif
+    for (uint step = 0; step < draft_steps && newpos + 1 + step < turn_length; ++step) {
 #ifndef LIGHTNING_GEMMA_NVFP4
         const uint *xr = exrow + ptab[3u * kEmbeddingTable + 1];
         const uint3 *row =
@@ -82,7 +87,7 @@ if (guessing && ctl[5] >= prompt_length && ctl[5] < turn_length) {
         }
         draft_norm[tid] = residual * draft_rms(residual, red, tid) * float(weight(2)[tid]);
         BAR;
-        if (!step) {
+        if (step + 1 < draft_steps) {
             FOR_ROWS(r, kW) {
                 float v = draft_dot(weight(1) + (ulong)r * 1024, draft_norm, 1024, lane);
                 if (!lane)
@@ -123,4 +128,46 @@ if (guessing && ctl[5] >= prompt_length && ctl[5] < turn_length) {
         BAR;
         draft_id = ctl[step + 1];
     }
+#if defined(LIGHTNING_FOUR_SLOT) && !defined(LIGHTNING_THIRD_ASSISTANT)
+    // Extend the two assistant proposals with the strongest matching suffix or table follower.
+    if (!tid && newpos + 3 < turn_length) {
+        HI[newpos + 1] = ctl[1];
+        HI[newpos + 2] = ctl[2];
+        uint token = next4[4u * ctl[2]];
+        bool found = false;
+        for (uint len = 3; len >= 1 && !found; --len) {
+            for (int start = int(newpos + 2) - int(len); start >= 0; --start) {
+                bool match = true;
+                for (uint j = 0; j < len; ++j)
+                    match &= HI[start + j] == HI[newpos + 3 - len + j];
+                if (match) {
+                    token = HI[start + len];
+                    found = true;
+                    break;
+                }
+            }
+            if (!found && len >= 2) {
+                uint a = HI[newpos + 3 - len], b = HI[newpos + 4 - len], c = ctl[2];
+                uint hash = a * 0x9E3779B1u ^ b * 0x85EBCA6Bu;
+                uint tag = a * 0x165667B1u + b * 0xD3A2646Cu + len;
+                if (len == 3) {
+                    hash ^= c * 0xC2B2AE35u ^ 0x27D4EB2Fu;
+                    tag += c * 0xFD7046C5u;
+                }
+                for (uint j = 0; j < 32; ++j) {
+                    const uint *row = pairs + 4 * ((hash + j) & kCtxMask);
+                    if (row[0] == 0xffffffffu)
+                        break;
+                    if (row[0] == (tag >> 18)) {
+                        token = row[1];
+                        found = true;
+                        break;
+                    }
+                }
+            }
+        }
+        ctl[3] = token;
+    }
+    BAR;
+#endif
 }

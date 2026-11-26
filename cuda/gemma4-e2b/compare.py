@@ -26,6 +26,7 @@ def make_runner(args, backend):
                 assistant=(args.assistant_dir / "model.safetensors")
                 if args.nvfp4
                 else None,
+                extra_proposal=args.extra_proposal,
             )
             return model.run
         else:
@@ -67,7 +68,7 @@ def make_runner(args, backend):
         spec = {
             "method": "mtp",
             "model": str(args.assistant_dir.resolve()),
-            "num_speculative_tokens": 2,
+            "num_speculative_tokens": 3 if args.extra_proposal == "assistant" else 2,
         }
     engine = LLM(
         model=str(args.data.resolve() / "google"),
@@ -137,7 +138,17 @@ if __name__ == "__main__":
     parser.add_argument(
         "--nvfp4", type=Path, help="Lightning compressed-tensors Gemma checkpoint"
     )
+    parser.add_argument(
+        "--extra-proposal",
+        choices=["history", "assistant"],
+        help="Verify a fourth slot from history or one more assistant call",
+    )
     args = parser.parse_args()
+    if args.extra_proposal and not (
+        args.nvfp4
+        or (args.backend == "vllm-mtp" and args.extra_proposal == "assistant")
+    ):
+        parser.error("Extra proposals require a compatible NVFP4 or vLLM assistant run")
     if args.nvfp4 and (
         args.model != "31b" or args.backend != "lithos" or not args.assistant_dir
     ):

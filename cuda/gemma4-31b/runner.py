@@ -14,7 +14,22 @@ from run import Gemma as E2B
 
 
 class Gemma31B(E2B):
-    def __init__(self, data, groups=None, followers=None, nvfp4=None, assistant=None):
+    def __init__(
+        self,
+        data,
+        groups=None,
+        followers=None,
+        nvfp4=None,
+        assistant=None,
+        extra_proposal=None,
+    ):
+        if extra_proposal not in (None, "history", "assistant") or (
+            extra_proposal and nvfp4 is None
+        ):
+            raise ValueError(
+                "Extra proposals require an NVFP4 target and a supported proposer"
+            )
+        self.slots = 4 if extra_proposal else 3
         device = cp.cuda.Device().attributes
         if not device["CooperativeLaunch"]:
             raise RuntimeError("Requires cooperative launch")
@@ -30,7 +45,11 @@ class Gemma31B(E2B):
                 raise ValueError(
                     "NVFP4 requires the assistant and the standard follower tables"
                 )
-            kernel_name = "nvfp4-tiled.cubin"
+            kernel_name = (
+                f"nvfp4-tiled-{extra_proposal}.cubin"
+                if extra_proposal
+                else "nvfp4-tiled.cubin"
+            )
         self.kernel = cp.RawModule(
             path=str(data / kernel_name), enable_cooperative_groups=True
         ).get_function("lithos_forward")
@@ -53,9 +72,10 @@ class Gemma31B(E2B):
         if followers is not None:
             self.next4, self.pairs = self.follower_overlay(followers)
         self.kv = cp.empty(2 * 60 * MAX_POS * 4096, cp.uint32)
-        self.exchange = cp.empty(2 * 3 * 21504 + 6 * self.groups, cp.uint32)
+        self.exchange = cp.empty(2 * self.slots * (21504 + self.groups), cp.uint32)
         self.scratch = cp.empty(
-            self.groups * 3 * (2 * 5376 + 32 * 512) + 2 * 60 * 3 * 4096, cp.float32
+            self.slots * (self.groups * (2 * 5376 + 32 * 512) + 2 * 60 * 4096),
+            cp.float32,
         )
         self.history = cp.empty(self.groups * (MAX_POS + 8), cp.uint32)
 
@@ -124,11 +144,13 @@ if __name__ == "__main__":
         type=Path,
         help="Compressed-tensors NVFP4 checkpoint, used with --assistant",
     )
+    parser.add_argument("--extra-proposal", choices=["history", "assistant"])
     args = parser.parse_args()
     model = Gemma31B(
         args.data.resolve(),
         followers=args.followers,
         nvfp4=args.nvfp4,
         assistant=args.assistant,
+        extra_proposal=args.extra_proposal,
     )
     print(json.dumps(model.run(args.ids, args.count, not args.no_guess)))

@@ -48,4 +48,4 @@ The custom three-bit Qwen target occupies **10.57 GiB**. On one RTX 5090 it deli
 
 The Qwen mixed-NVFP4 and Gemma GGUF Q4_0 paths each have a separate recipe covering weight formats, cache precision, greedy correctness and the same 56-prompt comparison. [Q4 port and benchmark recipe](cuda/quantized/README.md)
 
-With the same Gemma 4 31B NVFP4 checkpoint and two-token assistant on one RTX 5090, Lightning pooled **135.05 decode tok/s** and vLLM pooled **166.99** across 56 prompts. [Gemma NVFP4 benchmark](cuda/gemma4-31b/RESULTS.md#nvfp4-with-the-two-token-assistant-on-rtx-5090)
+On one RTX 5090, Gemma 4 31B NVFP4 reached **147.36 decode tok/s in Lightning** and **195.32 in vLLM** with three proposals from the same assistant across 56 prompts. With two assistant calls, Lightning reached **140.66** by verifying an additional history guess, up from **135.05** with two proposals alone. Both four-slot schedules reproduced all 6,720 Lightning target-only decisions. [Measurements and projection timings](cuda/gemma4-31b/RESULTS.md#four-verifier-slots-on-rtx-5090)

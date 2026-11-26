@@ -119,3 +119,41 @@ Earlier development runs measured 118.76 tok/s with checkpoint row order and 132
 Across the two engines, the first generated token matched on 54/56 prompts and the entire 120-token sequence matched on 3/56. The median common prefix was 11.5 generated tokens. Lightning uses FP32 KV and residual arithmetic. vLLM used its BF16 model dtype with automatic KV selection and CUDA graphs. The free-running throughputs include each engine’s realized draft acceptance on its own generated text.
 
 Replaying each prompt with guessing disabled reproduced all 6,720 generated IDs from the assistant run. Separate tests at 1,023 and 2,048 input positions passed the same comparison and checked pass counts. [Target-only replay](receipts/nvfp4-target-replay.jsonl.gz)
+
+## Four verifier slots on RTX 5090
+
+The native FP4 instruction produces eight columns. The original schedule used three to score the current input and two assistant proposals. The new schedule uses a fourth column to check one more proposed token against the same weights in the same pass. It computes the additional attention position and vocabulary scores, commits the longest verified KV prefix, and feeds the last accepted hidden state to the next assistant step.
+
+The following measurements use the same 56 prompts, a single active request, 120 greedy output IDs per prompt, the same NVFP4 checkpoint and the same BF16 assistant on RTX 5090 GPU 0. Pooled decode divides 6,664 subsequent tokens by total full-request time minus separately measured first-token time. Full turn includes prompt processing. Target passes in the table include prefill.
+
+| Engine | Proposal sources in order | Decode tok/s | Full-turn tok/s | Mean first token (ms) | Target passes |
+|---|---|---:|---:|---:|---:|
+| Lightning | Assistant ×2 | 135.05 | 115.25 | 160.1 | 3,181 |
+| Lightning | Assistant ×2, then history/followers | 140.66 | 122.55 | 133.2 | 2,771 |
+| Lightning | Assistant ×3 | 147.36 | 127.51 | 133.5 | 2,589 |
+| vLLM | Assistant ×2 | 166.99 | 146.92 | 104.1 | — |
+| vLLM | Assistant ×3 | 195.32 | 167.07 | 109.0 | — |
+
+History increased Lightning's pooled decode rate by 4.2% with the original two assistant calls. A third learned proposal raised it by 9.1% over the original. The full benchmark timed each configuration once per prompt. An eight-prompt, randomized interleaved screen also favored the third learned proposal. [History timings and IDs](receipts/nvfp4-four-history.jsonl.gz) · [Three-assistant timings and IDs](receipts/nvfp4-four-assistant.jsonl.gz) · [Matched vLLM timings and IDs](receipts/nvfp4-vllm-three.jsonl.gz)
+
+Each four-slot Lightning schedule reproduced all 6,720 greedy IDs from the saved single-position Lightning target. The two vLLM proposal depths also returned identical IDs to each other. Across engines, 54 of 56 first IDs and three complete 120-token sequences matched. Both engines read the same checkpoint, with different arithmetic and KV precision. [Target-only reference](receipts/nvfp4-target-replay.jsonl.gz)
+
+### Where the decode time went
+
+With **two assistant proposals**, four matched prompts required 189 additional Lightning target passes and 182 vLLM draft verifications. A Lightning pass averaged 18.81 ms in the instrumented fused-projection kernel. vLLM's decode wall time averaged 15.24 ms per draft verification. Its counters recorded 297 accepted draft tokens. The modest difference in verification counts leaves most of the speed gap in the cost per pass.
+
+| Target projection | Lightning phase ms/pass | vLLM GEMM ms/iteration |
+|---|---:|---:|
+| Q/K/V | 2.175 | 1.997 |
+| Attention output | 2.172 | 1.193 |
+| MLP gate/up | 5.644 | 4.829 |
+| MLP down | 4.211 | 2.683 |
+| **Total** | **14.202** | **10.702** |
+
+Lightning's device timers include adjacent work and synchronization. The vLLM column sums 960 target GEMM events over four profiled decode iterations of prompt 0. Its 960 separately dispatched FP4 activation-conversion kernels added 0.367 ms per iteration. The two largest differences are attention output and MLP down. The trace shows CUTLASS SM120 warp-specialized, block-scaled TMA kernels with 384 threads per block. Lightning used 1,024 threads per resident block. These timings identify where to optimize. Isolating the effect of any single scheduling choice requires a controlled comparison. [Stage timers, speculative counters and kernel trace extract](receipts/nvfp4-decode-profile.json.gz)
+
+Eight-prompt trials compared schedules in randomized order with resident weights. Reusing quantized activations gave 136.31 tok/s versus 134.05. Reducing the number of K partitions reached 139.20 but changed the reduction order and all eight greedy sequences. A full 56-prompt fused-projection run gave 135.08 with identical outputs. Explicit prefetch and shared activation staging each lost throughput. [Interleaved trials](receipts/nvfp4-schedule-trials.jsonl.gz)
+
+On the four-slot assistant build, computing two output tiles per warp while preserving the K reduction order produced identical IDs on all eight tuning prompts. Applying it to the attention-output and MLP-down shapes gave 148.72 tok/s, applying it to all eligible shapes gave 149.51, and the original 168-block schedule gave 149.68. Running the same kernel with 144 and 170 blocks gave 149.04 and 149.46. These trials retained the 168-block schedule. [Paired trials](receipts/nvfp4-schedule-trials.jsonl.gz) · [Full-suite fused projection trial](receipts/nvfp4-fused-projections.jsonl.gz)
+
+An independent replay with guessing disabled in the rebuilt four-slot runner matched all 56 measured outputs. It also verified generation across the 1,024-token attention window and at the final position of the 2,048-token cache. All 36 output-length checks passed, including a one-token prompt and responses clipped after one through five tokens. Four sampled projection shapes agreed with independent NumPy block quantization and FP64 dot products across all four columns. [Target replay and KV boundaries](receipts/nvfp4-four-target-replay.jsonl.gz) · [Short output checks](receipts/nvfp4-output-tails.jsonl.gz) · [Independent projection checks](receipts/nvfp4-four-projections.jsonl)

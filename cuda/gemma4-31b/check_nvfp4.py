@@ -14,18 +14,18 @@ HARNESS = """
 #include <cuda_bf16.h>
 #include "packed_dot.cuh"
 using T = __nv_bfloat16;
-constexpr unsigned kW=5376, kSlot=27136;
+constexpr unsigned P=SLOTS, kW=5376, kSlot=27136;
 __device__ float gelu(float x) { return 0.5f*x*(1+tanhf(0.7978845608f*(x+0.044715f*x*x*x))); }
 #include "nvfp4.cuh"
 extern "C" __global__ void check(const nvfp4::Matrix *m, const float *x, unsigned n,
                                  unsigned k, float *out, unsigned char *work) {
-  __shared__ float partial[32*16*3];
+  __shared__ float partial[32*16*P];
   nvfp4::project(*m,x,k,n,k,out,n,work,partial);
 }
 """
 
 
-def check(model, kernel):
+def check(model, kernel, slots):
     with model.open("rb") as f:
         start = int.from_bytes(f.read(8), "little")
         header = json.loads(f.read(start))
@@ -61,13 +61,13 @@ def check(model, kernel):
         wg = tensor("weight_global_scale", np.float32)[0]
         n, half = packed.shape
         k = half * 2
-        x = rng.normal(0, 1, (3, k)).astype(np.float32)
+        x = rng.normal(0, 1, (slots, k)).astype(np.float32)
         x[0, :16] = 0
         bits = x.view(np.uint32)
         x = ((bits + 0x7FFF + ((bits >> 16) & 1)) & np.uint32(0xFFFF0000)).view(
             np.float32
         )
-        blocks = x.reshape(3, -1, 16)
+        blocks = x.reshape(slots, -1, 16)
         scale = np.abs(blocks).max(-1) * (ig / np.float32(6))
 
         def nearest_even(value, lut):
@@ -86,13 +86,13 @@ def check(model, kernel):
         dequant_w = book[codes] * fp8[ws][:, :, None]
         alpha = np.float32(1 / ig) * np.float32(1 / wg)
         ref = (
-            dequant_x.reshape(3, k).astype(np.float64)
+            dequant_x.reshape(slots, k).astype(np.float64)
             @ dequant_w.reshape(n, k).astype(np.float64).T
             * alpha
         )
         w, s = tile_matrix(packed, ws)
         meta = np.array([(w.data.ptr, s.data.ptr, ig, alpha)], dtype=DESCRIPTOR)
-        out = cp.empty((3, n), cp.float32)
+        out = cp.empty((slots, n), cp.float32)
         kernel(
             (2,),
             (1024,),
@@ -102,7 +102,7 @@ def check(model, kernel):
                 np.uint32(n),
                 np.uint32(k),
                 out,
-                cp.empty(2 * 3 * (21504 // 2 + 21504 // 16), cp.uint8),
+                cp.empty(2 * slots * (21504 // 2 + 21504 // 16), cp.uint8),
             ),
         )
         error = np.abs(out.get() - ref)
@@ -114,7 +114,7 @@ def check(model, kernel):
                     "projection": name,
                     "columns": k,
                     "rows": n,
-                    "slots": 3,
+                    "slots": slots,
                     "relative_l2": relative,
                     "max_abs": float(error.max()),
                 }
@@ -128,6 +128,7 @@ def check(model, kernel):
 if __name__ == "__main__":
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument("model", type=Path)
+    p.add_argument("--slots", type=int, choices=(3, 4), default=3)
     args = p.parse_args()
     here = Path(__file__).resolve().parent
     with tempfile.TemporaryDirectory() as directory:
@@ -138,6 +139,7 @@ if __name__ == "__main__":
             [
                 "nvcc",
                 "-O3",
+                f"-DSLOTS={args.slots}",
                 "-arch=sm_120a",
                 "-cubin",
                 str(src),
@@ -148,4 +150,6 @@ if __name__ == "__main__":
             ],
             check=True,
         )
-        check(args.model, cp.RawModule(path=str(cubin)).get_function("check"))
+        check(
+            args.model, cp.RawModule(path=str(cubin)).get_function("check"), args.slots
+        )

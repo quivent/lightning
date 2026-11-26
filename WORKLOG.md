@@ -76,3 +76,9 @@
 ## Gemma NVFP4 with the assistant on one RTX 5090
 
 Ran the same Gemma 31B compressed-tensors NVFP4 checkpoint and two-token Google assistant on local GPU 0 through both engines. Lightning’s native tensor-core kernel improved from 118.76 to 132.58 decode tok/s by placing each warp’s weight fragments together in memory. Greedy replay exposed an attention reduction-order difference. Giving candidate and committed KV rows the same reduction order yielded 135.05 tok/s. vLLM measured 166.99 tok/s over the same 56 short prompts. [Results and raw timings](cuda/gemma4-31b/RESULTS.md#nvfp4-with-the-two-token-assistant-on-rtx-5090)
+
+### Fourth verifier position and projection profiling
+
+Recovered the four-position verifier idea from the earlier 31B assistant trial. Adapted it to NVFP4 so the target can verify three guesses per weight read. Two assistant calls followed by a history guess reached 140.66 decode tok/s. Three assistant calls reached 147.36, with 6,720/6,720 IDs matching single-position replay in both cases. The matched three-proposal vLLM run reached 195.32 tok/s. Replayed the rebuilt kernel across the attention-window and cache boundaries and checked short-output termination in all three schedules. [Implementation, build commands and raw results](cuda/gemma4-31b/README.md#four-verifier-slots)
+
+Instrumented the Lightning target and recorded the SM120 kernels vLLM dispatched on the same GPU. Attention output and MLP down had the largest measured differences per pass. Tried projection fusion, shared staging, weight prefetch, vectorized heads, distributed KV commits, paired output tiles and grid sizes. Recorded per-prompt timings and token equality for each completed tuning run. [Phase timings and scheduling trials](cuda/gemma4-31b/RESULTS.md#where-the-decode-time-went)

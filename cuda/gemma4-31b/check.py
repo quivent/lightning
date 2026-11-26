@@ -21,6 +21,7 @@ def main():
         type=Path,
         help="Use the compressed-tensors target and the assistant in data/assistant",
     )
+    parser.add_argument("--extra-proposal", choices=["history", "assistant"])
     args = parser.parse_args()
     paths = {
         "ref": TRIAL / "reference.json",
@@ -32,6 +33,7 @@ def main():
     model = Gemma31B(
         args.data.resolve(),
         nvfp4=args.nvfp4,
+        extra_proposal=args.extra_proposal,
         assistant=(args.data / "assistant/model.safetensors") if args.nvfp4 else None,
     )
 
