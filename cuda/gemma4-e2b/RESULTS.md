@@ -1,4 +1,12 @@
-# November 26 RTX 5090 comparison
+# Gemma 4 E2B on one RTX 5090
+
+## Concurrent attention across the three slots
+
+On a second RTX 5090 (PCI C1:00.0), Lightning reached **354.20 estimated decode tok/s** and **325.34 full-turn tok/s**. Mean first-token time was **32.87 ms**. The 54 wall-clock measurements cover the original 18 prompts with 120 outputs and three repetitions. [Standalone runs](receipts/attention-standalone.jsonl.gz)
+
+All 2,160 output IDs matched both the November 25 Metal outputs and guessing-off CUDA. The follower policy accepted 960 extra positions, including known prompt positions, across 1,597 passes. Six additional prompts matched the previous CUDA kernel and guessing-off execution, as did a 508-token input continued across the sliding window. A seven-block test exercised multiple attention jobs per block. [Original suite checks](receipts/attention-correctness.jsonl.gz) · [Additional checks and input IDs](receipts/attention-extra-checks.jsonl.gz)
+
+## First CUDA checkpoint
 
 [target evidence] Linux, one RTX 5090 at PCI 81:00.0, CUDA 13.2. Gemma 4 E2B text, one request at a time, 18 saved prompts, 7–48 input tokens, exactly 120 generated tokens, three repetitions. These prompts also served in development. No trained draft model was used. Build commands, model revisions and timing definitions are in the [rebuild instructions](README.md).
 

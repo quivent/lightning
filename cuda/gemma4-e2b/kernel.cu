@@ -3,6 +3,7 @@
 #include <cooperative_groups.h>
 #include <cuda_bf16.h>
 #include <cuda_runtime.h>
+#include <type_traits>
 using T = __nv_bfloat16;
 struct Scores {
     float x, y, z;
@@ -25,8 +26,7 @@ constexpr uint kMaxPos = 2048, kThreads = 1024u, kSG = 32u, kKvLayers = 15u, kKW
 constexpr float kEps = 1e-6f, kSqrtW = 39.191835884530846f, kInvSqrtW = 0.025515518153991442f;
 constexpr uint kPLI = kLayers * kPW; // 8960
 // one slot's working places (floats); a bundle holds P of them kSlot apart, then the K and V kept aside
-constexpr uint oX = 0u, oH = 1536u, oQ = 3072u, oK = 7168u, oV = 7680u, oA = 8192u, oD = 12288u,
-               oACT = 13824u, oPLI = 26112u, oGT = 35072u, oPART = 35328u;
+constexpr uint oX = 0u, oH = 1536u, oA = 8192u, oACT = 13824u, oPLI = 26112u, oGT = 35072u, oPART = 35328u;
 constexpr uint kSlot = 53248; // Float stride retained from the stage-8 scratch layout.
 constexpr uint oAside = kNS * kSlot;
 constexpr uint kAsidePlane = kKvLayers * kNS * kKW;
@@ -219,6 +219,8 @@ extern "C" __global__ __launch_bounds__(1024) void lithos_forward(
                        // follower, unused)
 
     const uint *policy) {
+    __shared__ float2 rotation[2][3][128];
+    __shared__ float query_row[kKW], current_key[kKW], current_value[kKW];
     __shared__ float red[P * kSG];
     __shared__ uint redi[P * kSG];
     __shared__ float redl[P * kSG];
@@ -260,6 +262,15 @@ extern "C" __global__ __launch_bounds__(1024) void lithos_forward(
         uint tk[4] = {ctl[0], ctl[1], ctl[2], ctl[3]};
         const uint cs = ctl[7]; // the slot that follows slot 1 this pass, or 0
 
+        // All layers reuse two rotary schedules for the three possible positions.
+        if (g < P * kQH && tid < 2 * 3 * 128u) {
+            const uint i = tid % 128, d = tid / 128 % 3, kind = tid / (3 * 128);
+            const uint hw = kind ? 512u : 256u;
+            const float inv = 1.0f / powf(kind ? 1000000.0f : 10000.0f, (float)(2u * i) / (float)hw);
+            float sn, c;
+            sincosf((pos + d) * inv, &sn, &c);
+            rotation[kind][d][i] = make_float2(sn, c);
+        }
         // # → ⊚   each slot's token row, unpacked from the packed output table
         {
             const uint *etab = pk + ptab[3u * 596u];
@@ -351,175 +362,123 @@ extern "C" __global__ __launch_bounds__(1024) void lithos_forward(
                         }
                 }
             MEET;
-            if (g < kQH) {
-                for (uint p = 0; p < P; p++) {
-                    float *Q = AT(p, oQ);
-                    float *KC = AT(p, oK);
-                    float *VC = AT(p, oV);
-                    for (uint i = tid; i < qd; i += kThreads)
-                        Q[i] = GET(p, i);
-                    if (own)
-                        for (uint i = tid; i < hw; i += kThreads) {
-                            KC[i] = GET(p, 4096u + i);
-                            VC[i] = GET(p, 4608u + i);
+            // One block evaluates one (slot, head) at a time. Every participating
+            // block keeps its own speculative KV so shared-KV layers can reuse it.
+            for (uint job = g; job < P * kQH; job += G) {
+                const uint p = job / kQH, h = job % kQH;
+                // Warp zero prepares this head's query. Six other warps prepare
+                // K and V for the three positions in layers that produce KV.
+                if (sg == 0 || (own && sg <= 2 * P)) {
+                    const bool query = sg == 0, value = sg > P;
+                    const uint slot = query ? p : (sg - 1u) % P;
+                    const uint offset = query ? h * hw : (value ? 4608u : 4096u);
+                    const float *row = LAST_ROWS + slot * EXS + offset;
+                    float ss = 0.0f;
+                    for (uint i = lane; i < hw; i += 32u)
+                        ss += row[i] * row[i];
+                    const float rs = rsqrtf(warp_sum(ss) / (float)hw + kEps);
+                    const T *nw = query ? TAB(2) : TAB(4);
+                    const uint half = hw / 2u;
+                    const uint rotated = kind == 1u ? hw / 8u : half;
+                    for (uint i = lane; i < half; i += 32u) {
+                        float a = row[i] * rs, b = row[i + half] * rs;
+                        if (!value) {
+                            a *= (float)nw[i];
+                            b *= (float)nw[i + half];
+                            if (i < rotated) {
+                                const float2 rot = rotation[kind][OFF(slot)][i];
+                                const float sn = rot.x, c = rot.y;
+                                const float x = a * c - b * sn;
+                                b = b * c + a * sn;
+                                a = x;
+                            }
                         }
-                }
-                BAR;
-
-                // sizing per head: Q's eight heads with a learned weight, K with one, V with none
-                for (uint head = sg; head < kQH + 2u; head += kSG)
-                    for (uint p = 0; p < P; p++) {
-                        float *v =
-                            (head < kQH) ? (AT(p, oQ) + head * hw) : (head == kQH ? AT(p, oK) : AT(p, oV));
-                        if (head < kQH || own) {
-                            float ss = 0.0f;
-                            for (uint i = lane; i < hw; i += 32u)
-                                ss += v[i] * v[i];
-                            ss = warp_sum(ss);
-                            float rs = rsqrtf(ss / (float)hw + kEps);
-                            const T *nw = (head < kQH) ? TAB(2) : TAB(4);
-                            for (uint i = lane; i < hw; i += 32u)
-                                v[i] = v[i] * rs * ((head <= kQH) ? (float)nw[i] : 1.0f);
-                        }
-                    }
-                BAR;
-
-                // ⊙ θ   slot 0 at this position, the guessed slots at the next
-                {
-                    const uint hh = hw / 2u;
-                    const uint rotated = (kind == 1u) ? (hw / 8u) : hh;
-                    const float base = (kind == 1u) ? 1000000.0f : 10000.0f;
-                    for (uint idx = tid; idx < (kQH + 1u) * hh; idx += kThreads) {
-                        uint h = idx / hh, i = idx % hh;
-                        if (h == kQH && !own)
-                            continue;
-                        if (i >= rotated)
-                            continue;
-                        float inv = 1.0f / powf(base, (float)(2u * i) / (float)hw);
-                        for (uint p = 0; p < P; p++) {
-                            float *v = (h < kQH) ? (AT(p, oQ) + h * hw) : AT(p, oK);
-                            float ang = (float)(pos + OFF(p)) * inv;
-                            float c = cosf(ang), sn = sinf(ang);
-                            float a0 = v[i], b0 = v[i + hh];
-                            v[i] = a0 * c - b0 * sn;
-                            v[i + hh] = b0 * c + a0 * sn;
+                        if (query) {
+                            query_row[i] = a;
+                            query_row[i + half] = b;
+                        } else if (slot == 0) {
+                            float *current = value ? current_value : current_key;
+                            current[i] = a;
+                            current[i + half] = b;
+                            if (job == 0) {
+                                uint *cache = (value ? vplane : kplane) + (layer * kMaxPos + pos) * kKW;
+                                cache[i] = __float_as_uint(a);
+                                cache[i + half] = __float_as_uint(b);
+                            }
+                        } else {
+                            float *saved = (value ? VS : KS) + (layer * kNS + slot) * kKW;
+                            saved[i] = a;
+                            saved[i + half] = b;
                         }
                     }
                 }
                 BAR;
+                auto attend = [&](auto headWidth) {
+                    constexpr uint per = decltype(headWidth)::value / 32u;
 
-                // slot 0's K and V into the one cache, through the shared KV buffer; the guessed slots' kept
-                // aside by each bundle
-                if (own) {
-                    if (g == 0u) {
-                        uint base = (layer * kMaxPos + pos) * kKW;
-                        const float *KC = AT(0u, oK);
-                        const float *VC = AT(0u, oV);
-                        for (uint i = tid; i < hw; i += kThreads) {
-                            kplane[base + i] = __float_as_uint(KC[i]);
-                            vplane[base + i] = __float_as_uint(VC[i]);
+                    const uint t0 = (kind == 0u && pos + 1u > kWindow) ? (pos + 1u - kWindow) : 0u;
+                    const uint oldest =
+                        (kind == 0u && pos + OFF(p) + 1u > kWindow) ? (pos + OFF(p) + 1u - kWindow) : 0u;
+                    float qv[per], acc[per];
+                    float mx = -INFINITY, l = 0.0f;
+                    for (uint m = 0; m < per; m++) {
+                        qv[m] = query_row[lane + 32u * m];
+                        acc[m] = 0.0f;
+                    }
+                    for (uint t = t0 + sg; t <= pos; t += kSG) {
+                        uint base = (src * kMaxPos + t) * kKW + lane;
+                        float dd = 0.0f;
+                        for (uint m = 0; m < per; m++) {
+                            float kk = (own && t == pos) ? current_key[lane + 32u * m]
+                                                         : __uint_as_float(kplane[base + 32u * m]);
+                            dd += qv[m] * kk;
+                        }
+                        const float score = warp_sum(dd);
+                        const bool on = t >= oldest;
+                        const float m_new = on ? max(mx, score) : mx;
+                        const float corr = (mx == -INFINITY && !on) ? 1.0f : expf(mx - m_new);
+                        const float pr = on ? expf(score - m_new) : 0.0f;
+                        l = l * corr + pr;
+                        mx = m_new;
+                        for (uint m = 0; m < per; m++) {
+                            float vv = (own && t == pos) ? current_value[lane + 32u * m]
+                                                         : __uint_as_float(vplane[base + 32u * m]);
+                            acc[m] = acc[m] * corr + pr * vv;
                         }
                     }
-                    for (uint p = 1; p < P; p++) {
-                        const float *KC = AT(p, oK);
-                        const float *VC = AT(p, oV);
-                        uint a = (layer * kNS + p) * kKW;
-                        for (uint i = tid; i < hw; i += kThreads) {
-                            KS[a + i] = KC[i];
-                            VS[a + i] = VC[i];
-                        }
-                    }
-                }
-            }
-            MEET;
-
-            // △ - ^ Σ ⅟ *   eight heads, all reading the one K and V; sliding layers look back 512.
-            // A head belongs to one bundle; its warps interleave positions and keep a
-            // running softmax per slot; the shares are joined. A guessed slot stands one position on:
-            // it looks at everything slot 0 looks at (less the oldest, when the window is full) and at
-            // itself.
-            for (uint h = g; h < kQH; h += G) {
-                const uint per = hw / 32u; // head values per lane: 8 or 16
-                const uint t0 = (kind == 0u && pos + 1u > kWindow) ? (pos + 1u - kWindow) : 0u;
-                uint t0p[4]; // the oldest position each slot looks at
-                for (uint p = 0; p < 4u; p++)
-                    t0p[p] = (kind == 0u && pos + OFF(p) + 1u > kWindow) ? (pos + OFF(p) + 1u - kWindow) : 0u;
-                float qv[3][16], acc[3][16];
-                float mx[3], l[3];
-                for (uint p = 0; p < P; p++) {
-                    const float *Q = AT(p, oQ);
-                    for (uint m = 0; m < per; m++) {
-                        qv[p][m] = Q[h * hw + lane + 32u * m];
-                        acc[p][m] = 0.0f;
-                    }
-                    mx[p] = -INFINITY;
-                    l[p] = 0.0f;
-                }
-                for (uint t = t0 + sg; t <= pos; t += kSG) {
-                    uint base = (src * kMaxPos + t) * kKW + lane;
-                    float dd[4] = {0.0f, 0.0f, 0.0f, 0.0f};
-                    for (uint m = 0; m < per; m++) {
-                        float kk = __uint_as_float(kplane[base + 32u * m]);
-                        for (uint p = 0; p < P; p++)
-                            dd[p] += qv[p][m] * kk;
-                    }
-                    float corr[3], pr[3];
-                    for (uint p = 0; p < P; p++) {
-                        float score = warp_sum(dd[p]);
-                        bool on = (t >= t0p[p]);
-                        float m_new = on ? max(mx[p], score) : mx[p];
-                        corr[p] = expf(mx[p] - m_new);
-                        pr[p] = on ? expf(score - m_new) : 0.0f;
-                        if (mx[p] == -INFINITY && !on)
-                            corr[p] = 1.0f;
-                        l[p] = l[p] * corr[p] + pr[p];
-                        mx[p] = m_new;
-                    }
-                    for (uint m = 0; m < per; m++) {
-                        float vv = __uint_as_float(vplane[base + 32u * m]);
-                        for (uint p = 0; p < P; p++)
-                            acc[p][m] = acc[p][m] * corr[p] + pr[p] * vv;
-                    }
-                }
-                // the guessed slot looks at itself; slot 3, two positions on, first at slot 1, which stands
-                // between
-                if (sg == 0u)
-                    for (uint p = 1; p < P; p++)
-                        for (uint via = (p == cs ? 1u : p); via <= p; via += (p - via > 0u ? p - via : 1u)) {
+                    // A chained guess attends to its parent before attending to itself.
+                    if (sg == 0u && p != 0u)
+                        for (uint via = (p == cs ? 1u : p); via <= p; ++via) {
                             uint a = (src * kNS + via) * kKW + lane;
                             float dd = 0.0f;
                             for (uint m = 0; m < per; m++)
-                                dd += qv[p][m] * KS[a + 32u * m];
+                                dd += qv[m] * KS[a + 32u * m];
                             float score = warp_sum(dd);
-                            float m_new = max(mx[p], score);
-                            float corr = expf(mx[p] - m_new), pr = expf(score - m_new);
-                            l[p] = l[p] * corr + pr;
+                            float m_new = max(mx, score);
+                            float corr = expf(mx - m_new), pr = expf(score - m_new);
+                            l = l * corr + pr;
                             for (uint m = 0; m < per; m++)
-                                acc[p][m] = acc[p][m] * corr + pr * VS[a + 32u * m];
-                            mx[p] = m_new;
+                                acc[m] = acc[m] * corr + pr * VS[a + 32u * m];
+                            mx = m_new;
                         }
-                // The join. Every lane group has its largest score in red; each rescales its own share to
-                // the largest of all and puts it down; then each thread adds up one value of the head across
-                // the warp shares. (One lane group joining all 32 shares by itself was most of the time
-                // between the tables: 1.9 ms a pass for one slot, 5.9 for three.)
-                if (lane == 0)
-                    for (uint p = 0; p < P; p++)
-                        red[p * kSG + sg] = mx[p];
-                BAR;
-                for (uint p = 0; p < P; p++) {
-                    float *PART = AT(p, oPART);
-                    float M = -INFINITY;
-                    for (uint q = 0; q < kSG; q++)
-                        M = max(M, red[p * kSG + q]);
-                    float f = (l[p] > 0.0f) ? expf(mx[p] - M) : 0.0f;
-                    for (uint m = 0; m < per; m++)
-                        PART[sg * kKW + lane + 32u * m] = acc[p][m] * f;
+                    // Rescale the warp-local softmax sums to a common maximum,
+                    // then assign each output dimension to one thread for the join.
                     if (lane == 0)
-                        redl[p * kSG + sg] = l[p] * f;
-                }
-                BAR;
-                for (uint dim = tid; dim < hw; dim += kThreads)
-                    for (uint p = 0; p < P; p++) {
+                        red[p * kSG + sg] = mx;
+                    BAR;
+                    {
+                        float *PART = AT(p, oPART);
+                        float M = -INFINITY;
+                        for (uint q = 0; q < kSG; q++)
+                            M = max(M, red[p * kSG + q]);
+                        float f = (l > 0.0f) ? expf(mx - M) : 0.0f;
+                        for (uint m = 0; m < per; m++)
+                            PART[sg * kKW + lane + 32u * m] = acc[m] * f;
+                        if (lane == 0)
+                            redl[p * kSG + sg] = l * f;
+                    }
+                    BAR;
+                    for (uint dim = tid; dim < hw; dim += kThreads) {
                         const float *PART = AT(p, oPART);
                         float Lsum = 0.0f, sum = 0.0f;
                         for (uint q = 0; q < kSG; q++) {
@@ -528,6 +487,11 @@ extern "C" __global__ __launch_bounds__(1024) void lithos_forward(
                         }
                         PUT(p, h * hw + dim, sum / Lsum);
                     }
+                };
+                if (hw == 256u)
+                    attend(std::integral_constant<uint, 256>{});
+                else
+                    attend(std::integral_constant<uint, 512>{});
                 BAR;
             }
             MEET;

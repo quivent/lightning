@@ -85,6 +85,9 @@ if __name__ == "__main__":
     parser.add_argument("data", type=Path)
     parser.add_argument("output", type=Path)
     parser.add_argument("--url", default="http://127.0.0.1:17483")
+    parser.add_argument(
+        "--prompts", type=Path, help="Use a JSON list of examples with prompt_ids."
+    )
     parser.add_argument("--rounds", type=int, default=3)
     args = parser.parse_args()
     if args.rounds < 1:
@@ -97,6 +100,8 @@ if __name__ == "__main__":
         ("fresh", receipts / "fresh.json"),
         ("fresh2", receipts / "v2/fresh2.json"),
     ]
+    if args.prompts:
+        sets = [(args.prompts.stem, args.prompts)]
     warmup = json.loads(sets[0][1].read_text())[0]["prompt_ids"]
     for runner in runners.values():
         timed(runner, warmup, 120)
