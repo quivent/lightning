@@ -50,3 +50,18 @@ The default kernel also reproduced all 36 recorded sequences with guessing disab
 ## Skipping vocabulary scoring during prefill
 
 On the Max-Q card, a candidate using fixed 31B layer dimensions and skipping the output head wherever all three successors were already in the prompt returned the same tokens, pass counts and acceptance counts on all 54 timed requests. Mean time through the first token fell from 375.4 to 362.5 ms (3.4%). Pooled decode measured 34.23 versus the baseline's 34.51 tokens/s, and full-turn throughput measured 31.26 versus 31.38. These were separate three-round sessions. The original kernel remains the default. [Candidate timings](receipts/fixed-geometry-skip.jsonl.gz) · [Build flags](README.md)
+
+## Expanded comparison across 60 distinct prompts
+
+We froze 24 additional prompts before testing new kernels. Each engine generated 120 tokens per request on the same RTX PRO 6000 Max-Q, with one request at a time. The 56-prompt pool gives each distinct short prompt equal weight by using round one of the original 18, the earlier 14, and the new 24. All rates pool elapsed times. The four long-context cases are reported separately above.
+
+| Suite | Engine | Decode tokens/s | Full-turn tokens/s | Mean first token (ms) |
+|---|---|---:|---:|---:|
+| New 24 | Lightning | 37.83 | 33.36 | 450.7 |
+| | vLLM | 18.20 | 18.19 | 59.1 |
+| | llama.cpp | 19.21 | 19.01 | 117.2 |
+| All 56 short | Lightning | 37.49 | 33.15 | 446.2 |
+| | vLLM | 19.07 | 19.05 | 56.3 |
+| | llama.cpp | 19.13 | 18.94 | 116.8 |
+
+The default Lightning kernel agreed with eager FP32 on all **7,200 generated token decisions across 60 distinct prompts**, including the four long inputs. [Frozen additional inputs](receipts/extended.json) · [Three-engine measurements](receipts/extended.jsonl.gz) · [Additional FP32 decisions](receipts/extended-fp32.jsonl.gz)
