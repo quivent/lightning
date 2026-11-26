@@ -1,6 +1,6 @@
 // CUDA target trial for the Gemma 4 E2B score, derived from Sayer's stage-8
 // gemma4_e2b_spec.metal. One cooperative grid owns the full turn.
-#include <cooperative_groups.h>
+#include <cuda/atomic>
 #include <cuda_bf16.h>
 #include <cuda_runtime.h>
 #include <type_traits>
@@ -42,110 +42,117 @@ constexpr uint kCtxMask = (1u << 23) - 1u; // places in the followers table, les
 // rows dealt out beforehand: lane group s of S takes a fixed share
 #define FOR_ROWS(r, R) for (uint r = (s * (R)) / S, r##_end = ((s + 1u) * (R)) / S; r < r##_end; r++)
 
-// One read of a packed row; every slot's sum is made from the same unpacked weight.
-#define F12(f) __uint_as_float((((f) & 0x800u) << 20) | ((base << 23) + (((f) & 0x7ffu) << 16)))
-__device__ inline Scores lane_dot12(const uint *w, const uint *xr, const uint *xe, uint r, uint base,
-                                    const float *in, uint columns, uint lane, uint stride) {
-    const uint3 *row = (const uint3 *)w;
-    const float *i0 = in;
-    const float *i1 = in + stride;
-    const float *i2 = in + 2u * stride;
+// Each lane decodes eight weights at a time and applies them to all three inputs.
+// K/V and gate/up each reuse the same input tile across two independent tables.
+struct PackedRow {
+    const uint3 *weights;
+    const uint *exceptions;
+    uint base;
+};
 
-    float a0 = 0.0f;
-    float a1 = 0.0f;
-    float a2 = 0.0f;
-    for (uint j = lane; j < columns / 8u; j += 32u) {
-        uint3 u = row[j];
-        float4 x00 = reinterpret_cast<const float4 *>(i0)[2 * j + 0];
-        float4 x01 = reinterpret_cast<const float4 *>(i1)[2 * j + 0];
-        float4 x02 = reinterpret_cast<const float4 *>(i2)[2 * j + 0];
-        {
-            float v = F12(u.x & 0xfffu);
-            a0 = fmaf(v, x00.x, a0);
-            a1 = fmaf(v, x01.x, a1);
-            a2 = fmaf(v, x02.x, a2);
-        }
-        {
-            float v = F12((u.x >> 12) & 0xfffu);
-            a0 = fmaf(v, x00.y, a0);
-            a1 = fmaf(v, x01.y, a1);
-            a2 = fmaf(v, x02.y, a2);
-        }
-        {
-            float v = F12((u.x >> 24) | ((u.y & 0xfu) << 8));
-            a0 = fmaf(v, x00.z, a0);
-            a1 = fmaf(v, x01.z, a1);
-            a2 = fmaf(v, x02.z, a2);
-        }
-        {
-            float v = F12((u.y >> 4) & 0xfffu);
-            a0 = fmaf(v, x00.w, a0);
-            a1 = fmaf(v, x01.w, a1);
-            a2 = fmaf(v, x02.w, a2);
-        }
-        float4 x10 = reinterpret_cast<const float4 *>(i0)[2 * j + 1];
-        float4 x11 = reinterpret_cast<const float4 *>(i1)[2 * j + 1];
-        float4 x12 = reinterpret_cast<const float4 *>(i2)[2 * j + 1];
-        {
-            float v = F12((u.y >> 16) & 0xfffu);
-            a0 = fmaf(v, x10.x, a0);
-            a1 = fmaf(v, x11.x, a1);
-            a2 = fmaf(v, x12.x, a2);
-        }
-        {
-            float v = F12((u.y >> 28) | ((u.z & 0xffu) << 4));
-            a0 = fmaf(v, x10.y, a0);
-            a1 = fmaf(v, x11.y, a1);
-            a2 = fmaf(v, x12.y, a2);
-        }
-        {
-            float v = F12((u.z >> 8) & 0xfffu);
-            a0 = fmaf(v, x10.z, a0);
-            a1 = fmaf(v, x11.z, a1);
-            a2 = fmaf(v, x12.z, a2);
-        }
-        {
-            float v = F12(u.z >> 20);
-            a0 = fmaf(v, x10.w, a0);
-            a1 = fmaf(v, x11.w, a1);
-            a2 = fmaf(v, x12.w, a2);
-        }
-    }
-    for (uint k = xr[r] + lane, k_end = xr[r + 1u]; k < k_end; k += 32u) {
-        uint en = xe[k];
-        uint c = en & 0xffffu;
-        float wv = __uint_as_float(en & 0xffff0000u), st = -__uint_as_float(base << 23);
-        a0 = fmaf(wv, i0[c], a0);
-        a0 = fmaf(st, i0[c], a0);
-        a1 = fmaf(wv, i1[c], a1);
-        a1 = fmaf(st, i1[c], a1);
-        a2 = fmaf(wv, i2[c], a2);
-        a2 = fmaf(st, i2[c], a2);
-    }
-    Scores out = Scores{};
-    out.x = warp_sum(a0);
-    out.y = warp_sum(a1);
-    out.z = warp_sum(a2);
-    return out;
+__device__ inline uint3 stream_weights(const uint3 *src) {
+    const uint *w = reinterpret_cast<const uint *>(src);
+    return make_uint3(__ldcs(w), __ldcs(w + 1), __ldcs(w + 2));
 }
-// slot: which packed table; o: the input's place in a slot's working places
+
+__device__ inline float expand_weight(uint code, uint base) {
+    return __uint_as_float(((code & 0x800u) << 20) | ((base << 23) + ((code & 0x7ffu) << 16)));
+}
+__device__ inline void accumulate(Scores &v, float w, float x, float y, float z) {
+    v.x = fmaf(w, x, v.x);
+    v.y = fmaf(w, y, v.y);
+    v.z = fmaf(w, z, v.z);
+}
+template <unsigned N>
+__device__ __forceinline__ void dot_rows(const PackedRow (&tables)[N], const uint *entries, uint r,
+                                         const float *in, uint columns, uint lane, uint stride,
+                                         Scores (&out)[N]) {
+    const float *x = in, *y = in + stride, *z = in + 2u * stride;
+    for (uint j = lane; j < columns / 8u; j += 32u) {
+        uint3 bits[N];
+#pragma unroll
+        for (uint n = 0; n < N; n++)
+            bits[n] = stream_weights(tables[n].weights + j);
+        const float4 x0 = reinterpret_cast<const float4 *>(x)[2 * j];
+        const float4 y0 = reinterpret_cast<const float4 *>(y)[2 * j];
+        const float4 z0 = reinterpret_cast<const float4 *>(z)[2 * j];
+#pragma unroll
+        for (uint n = 0; n < N; n++) {
+            const uint3 u = bits[n];
+            const uint base = tables[n].base;
+            accumulate(out[n], expand_weight(u.x, base), x0.x, y0.x, z0.x);
+            accumulate(out[n], expand_weight(u.x >> 12, base), x0.y, y0.y, z0.y);
+            accumulate(out[n], expand_weight((u.x >> 24) | (u.y << 8), base), x0.z, y0.z, z0.z);
+            accumulate(out[n], expand_weight(u.y >> 4, base), x0.w, y0.w, z0.w);
+        }
+        const float4 x1 = reinterpret_cast<const float4 *>(x)[2 * j + 1];
+        const float4 y1 = reinterpret_cast<const float4 *>(y)[2 * j + 1];
+        const float4 z1 = reinterpret_cast<const float4 *>(z)[2 * j + 1];
+#pragma unroll
+        for (uint n = 0; n < N; n++) {
+            const uint3 u = bits[n];
+            const uint base = tables[n].base;
+            accumulate(out[n], expand_weight(u.y >> 16, base), x1.x, y1.x, z1.x);
+            accumulate(out[n], expand_weight((u.y >> 28) | (u.z << 4), base), x1.y, y1.y, z1.y);
+            accumulate(out[n], expand_weight(u.z >> 8, base), x1.z, y1.z, z1.z);
+            accumulate(out[n], expand_weight(u.z >> 20, base), x1.w, y1.w, z1.w);
+        }
+    }
+#pragma unroll
+    for (uint n = 0; n < N; n++) {
+        const uint *exceptions = tables[n].exceptions;
+        for (uint k = exceptions[r] + lane, end = exceptions[r + 1]; k < end; k += 32u) {
+            uint e = entries[k], c = e & 0xffffu;
+            accumulate(out[n], __uint_as_float(e & 0xffff0000u), x[c], y[c], z[c]);
+            accumulate(out[n], -__uint_as_float(tables[n].base << 23), x[c], y[c], z[c]);
+        }
+        out[n].x = warp_sum(out[n].x);
+        out[n].y = warp_sum(out[n].y);
+        out[n].z = warp_sum(out[n].z);
+    }
+}
+__device__ inline PackedRow packed_row(const uint *pk, const ulong *desc, const uint *exrow, uint slot,
+                                       uint r, uint cols) {
+    return {reinterpret_cast<const uint3 *>(pk + desc[3u * slot]) + ((ulong)r * (cols / 8u)),
+            exrow + desc[3u * slot + 1u], (uint)desc[3u * slot + 2u]};
+}
+
+__device__ inline Scores dot_one(PackedRow table, const uint *entries, uint row, const float *input,
+                                 uint cols, uint lane, uint stride) {
+    const PackedRow tables[] = {table};
+    Scores result[1]{};
+    dot_rows(tables, entries, row, input, cols, lane, stride, result);
+    return result[0];
+}
 #define LAST_ROWS (reinterpret_cast<const float *>(ex + ((meets - 1u) & 1u) * kHalf))
 #define FROM_EX(o) ((o) == oA || (o) == oGT || (o) == oACT)
+#define ROW(slot, r, cols) packed_row(pk, ptab, exrow, slot, r, cols)
 #define DOTS(slot, r, o, cols)                                                                               \
-    lane_dot12(pk + ptab[3u * (slot)] + (ulong)(r) * ((cols) / 8u * 3u), exrow + ptab[3u * (slot) + 1u],     \
-               exent, r, (uint)ptab[3u * (slot) + 2u], (FROM_EX(o) ? LAST_ROWS : B + (o)), cols, lane,       \
-               FROM_EX(o) ? EXS : kSlot)
+    dot_one(ROW(slot, r, cols), exent, r, (FROM_EX(o) ? LAST_ROWS : B + (o)), cols, lane,                    \
+            FROM_EX(o) ? EXS : kSlot)
 #define DOTT(n, r, o, cols) DOTS(layer * 17u + (n), r, o, cols)
 
 __device__ inline float gelu(float x) {
     return 0.5f * x * (1.0f + tanhf(0.7978845608028654f * (x + 0.044715f * x * x * x)));
 }
 
-// All blocks are resident. The grid barrier publishes completed rows and KV writes.
+// Cooperative launch keeps every block resident. A leader publishes its block's
+// writes after the local barrier. The acquire/release arrivals form one chain;
+// acquiring the completed generation makes every producer visible to the readers.
+__device__ inline void publish(uint *arrivals, uint goal, uint tid) {
+    __syncthreads();
+    if (tid == 0) {
+        cuda::atomic_ref<uint, cuda::thread_scope_device> count(*arrivals);
+        count.fetch_add(1, cuda::memory_order_acq_rel);
+        while (count.load(cuda::memory_order_acquire) < goal) {
+        }
+    }
+    __syncthreads();
+}
 #define MEET                                                                                                 \
     {                                                                                                        \
-        cooperative_groups::this_grid().sync();                                                              \
         ++meets;                                                                                             \
+        publish(stats + 7, meets * G, tid);                                                                  \
     }
 
 // ** Σ √ ⅟ *   every slot: dst = src sized, times the learned weight
@@ -199,6 +206,14 @@ __device__ inline void size_add(float *B, const float *rows, const T *w, float a
     BAR;
 }
 
+#ifdef LIGHTNING_TIMESTAMPS
+__device__ inline unsigned long long device_time_ns() {
+    unsigned long long now;
+    asm volatile("mov.u64 %0, %%globaltimer;" : "=l"(now));
+    return now;
+}
+#endif
+
 extern "C" __global__ __launch_bounds__(1024) void lithos_forward(
     const uint *input_ids, uint *output_ids,
     const T *w1,      // the small sizing vectors and the layers' own numbers, copied by the runner
@@ -241,6 +256,11 @@ extern "C" __global__ __launch_bounds__(1024) void lithos_forward(
     uint *vplane = kv + kKvLayers * kMaxPos * kKW;
 
     uint meets = 0, pos = 0;
+#ifdef LIGHTNING_TIMESTAMPS
+    auto *ticks = reinterpret_cast<unsigned long long *>(stats + 8);
+    if (g == 0 && tid == 0)
+        ticks[0] = device_time_ns();
+#endif
 
     if (tid == 0) {
         uint t0 = input_ids[0];
@@ -286,7 +306,7 @@ extern "C" __global__ __launch_bounds__(1024) void lithos_forward(
                     uint f = (k < 5u) ? (uint)(lo >> (12u * k)) & 0xfffu
                                       : (k == 5u ? ((u.y >> 28) | ((u.z & 0xffu) << 4))
                                                  : ((u.z >> (12u * k - 64u)) & 0xfffu));
-                    float v = F12(f);
+                    float v = expand_weight(f, base);
                     for (uint q = xr[tk[p]], q_end = xr[tk[p] + 1u]; q < q_end; q++) {
                         uint en = exent[q];
                         if ((en & 0xffffu) == i)
@@ -353,8 +373,10 @@ extern "C" __global__ __launch_bounds__(1024) void lithos_forward(
             }
             if (own)
                 FOR_ROWS(r, hw) {
-                    Scores kq = DOTT(3, r, oH, kW);
-                    Scores vq = DOTT(5, r, oH, kW);
+                    const PackedRow tables[] = {ROW(layer * 17u + 3, r, kW), ROW(layer * 17u + 5, r, kW)};
+                    Scores values[2]{};
+                    dot_rows(tables, exent, r, B + oH, kW, lane, kSlot, values);
+                    const Scores kq = values[0], vq = values[1];
                     if (lane == 0)
                         for (uint p = 0; p < P; p++) {
                             PUT(p, 4096u + r, kq[p]);
@@ -509,8 +531,10 @@ extern "C" __global__ __launch_bounds__(1024) void lithos_forward(
             // ** Σ √ ⅟ *  · · ⊚
             size_to(B, oH, oX, TAB(8), red, tid, lane, sg);
             FOR_ROWS(r, mid) {
-                Scores gv = DOTT(9, r, oH, kW);
-                Scores uv = DOTT(10, r, oH, kW);
+                const PackedRow tables[] = {ROW(layer * 17u + 9, r, kW), ROW(layer * 17u + 10, r, kW)};
+                Scores values[2]{};
+                dot_rows(tables, exent, r, B + oH, kW, lane, kSlot, values);
+                const Scores gv = values[0], uv = values[1];
                 if (lane == 0)
                     for (uint p = 0; p < P; p++)
                         PUT(p, r, gelu(gv[p]) * uv[p]);
@@ -640,6 +664,14 @@ extern "C" __global__ __launch_bounds__(1024) void lithos_forward(
                 }
             }
             if (g == 0) {
+#ifdef LIGHTNING_TIMESTAMPS
+                if (pos < prompt_length && newpos >= prompt_length) {
+                    ticks[1] = device_time_ns();
+                    stats[14] = newpos - prompt_length + 1u;
+                }
+                if (newpos == turn_length)
+                    ticks[2] = device_time_ns();
+#endif
                 stats[0] += 1u;
                 stats[1] += (right != 0u) ? 1u + chain : 0u;
             }

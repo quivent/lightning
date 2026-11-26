@@ -17,3 +17,11 @@
 - Froze six additional prompts after selecting the kernel. Checked the new path against the previous checkpoint and guessing-off execution on those prompts and across the 512-position sliding window. [Measurements and receipts](cuda/gemma4-e2b/RESULTS.md)
 
 - Alternating with stock vLLM on C1:00.0 produced 358.16 versus 253.25 decode tok/s. On six held-out prompts the rates were 377.20 and 253.59. All 54 standalone llama.cpp outputs on the original suite matched Lightning. Alternating the two CUDA checkpoints on E1:00.0 measured 356.71 versus 289.32 tok/s on identical trajectories.
+
+## 2026-11-26 · Pursuing a 50% paired decode gain
+
+- Kept the model, three candidate slots, follower tables and verification policy fixed. Tested two and four slots, split projection rows, fused input loads, streaming cache hints and device-scope barriers. Also tried native BF16 tensor-core projections with high/low activation parts. The final build streams the packed weights, reuses three FP32 inputs across K/V and gate/up, and publishes each grid phase with an acquire/release arrival counter. It retains the previous FP32 normalization order.
+- A development variant reached 417.37 standalone decode tok/s on the original suite in three rounds. The unified implementation reached 402.27 decode and 369.76 full-turn tok/s in five rounds. The first-token mean was 28.71 ms. The model and tables stay outside Git.
+- Verified every saved Metal ID with guessing on and off. Fourteen separate cases checked the older CUDA checkpoint, acceptance accounting, grids of 1–128 blocks and contexts up to the full 2,048 positions. Compute Sanitizer memcheck reported zero errors on a one-pass three-position turn containing the maximum vocabulary ID.
+- Added an optional build that timestamps first and last output commits on-device. On PCI A1:00.0 the direct post-first-pass rate was 397.11 tok/s and the two-request GPU-event estimate was 397.19 on the same 18 prompts.
+- The initial cross-engine stress run found that vLLM and llama.cpp allowed 119 outputs at 1,929 input tokens. Repeated the full comparative sweep with 1,928 inputs, which leaves room for 120 outputs under every engine's 2,048-token limit.

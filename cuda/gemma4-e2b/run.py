@@ -117,7 +117,7 @@ class Gemma:
         )
         self.history = cp.empty(self.groups * (MAX_POS + 8), cp.uint32)
 
-    def run(self, tokens, count, guessing=True):
+    def run(self, tokens, count, guessing=True, device_timing=False):
         if not tokens or min(tokens) < 0 or max(tokens) >= VOCAB:
             raise ValueError("Expected nonempty Gemma token IDs in vocabulary")
         # The last prompt position predicts the first output token.
@@ -126,7 +126,7 @@ class Gemma:
             raise ValueError("Turn must fit the 2048-position KV cache")
         ids = cp.asarray(tokens, dtype=cp.uint32)
         result = cp.empty(steps, cp.uint32)
-        stats = cp.zeros(8, cp.uint32)
+        stats = cp.zeros(16, cp.uint32)
         u = np.uint32
         args = (
             ids,
@@ -153,12 +153,21 @@ class Gemma:
         self.kernel((self.groups,), (self.kernel.max_threads_per_block,), args)
         stop.record()
         stop.synchronize()
-        return {
+        turn = {
             "tokens": result[len(tokens) - 1 :].get().tolist(),
             "passes": int(stats[0].get()),
             "accepted": int(stats[1].get()),
             "gpu_ms": cp.cuda.get_elapsed_time(start, stop),
         }
+        if device_timing:
+            counters = stats.get()
+            begin, first, end = map(int, counters[8:14].view(np.uint64))
+            if not begin or not begin <= first <= end:
+                raise ValueError("Build the timing cubin with -DLIGHTNING_TIMESTAMPS")
+            turn["through_first_pass_ms"] = (first - begin) / 1e6
+            turn["after_first_pass_ms"] = (end - first) / 1e6
+            turn["tokens_after_first_pass"] = count - int(counters[14])
+        return turn
 
 
 if __name__ == "__main__":

@@ -21,6 +21,7 @@ def read(path):
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("data", type=Path)
+    parser.add_argument("--device-timing", action="store_true")
     parser.add_argument("--groups", type=int)
     parser.add_argument("--rounds", type=int, default=1)
     args = parser.parse_args()
@@ -42,7 +43,7 @@ if __name__ == "__main__":
             plain = model.run(ids, 120, False)
             for trial in range(args.rounds):
                 first = model.run(ids, 1)
-                full = model.run(ids, 120)
+                full = model.run(ids, 120, device_timing=args.device_timing)
                 same = full["tokens"] == plain["tokens"]
                 inconsistent |= not same or full["tokens"] != metal[i]["tokens"]
                 print(
@@ -61,6 +62,15 @@ if __name__ == "__main__":
                             "first_ms": first["gpu_ms"],
                             "full_ms": full["gpu_ms"],
                             "decode_tps": 119000 / (full["gpu_ms"] - first["gpu_ms"]),
+                            **{
+                                k: full[k]
+                                for k in (
+                                    "through_first_pass_ms",
+                                    "after_first_pass_ms",
+                                    "tokens_after_first_pass",
+                                )
+                                if args.device_timing
+                            },
                             "tokens": full["tokens"],
                         }
                     ),

@@ -2,7 +2,7 @@
 
 [target evidence] Last verified 2026-11-26. This handwritten CUDA realization follows the [Gemma score](../../reference/gemma4-e2b/gemma4_e2b_persistent_kernel.ls), its schema-12 Lion and the [three-slot Metal trial](../../reference/gemma4-e2b/gemma4_e2b_spec.metal). The host accepts pretokenized text, binds weights and cursors, launches one cooperative grid, and returns greedy token IDs. The kernel owns the prompt, layer and decode loops. The context limit in this build is 2,048 positions.
 
-The measured launch uses 128 blocks of 1,024 threads. Each warp owns a range of projection rows. Each packed weight is decoded once and used for all three positions. Groups of four FP32 inputs are loaded together. The 24 attention jobs cover eight heads at each of three positions. Each block normalizes and rotates its own query, computes the local key and value when needed, and evaluates the attention for its position. The two head widths have specialized loops. All 35 layers reuse the rotary coefficients computed at the start of the pass. For the attention output, feed-forward activation and per-layer gate, the next projection reads the producer's rows directly from the alternating exchange buffers. Residual normalization reads those rows there too. A cooperative grid barrier publishes each completed stage and prevents reuse of a buffer that still has readers.
+The measured launch uses 128 blocks of 1,024 threads. Each warp owns a range of projection rows. Each packed weight is decoded once and used for all three positions. Groups of four FP32 inputs are loaded together. Packed weight reads use the CUDA streaming cache hint. Gate/up and K/V projection pairs share each input load. The 24 attention jobs cover eight heads at each of three positions. Each block normalizes and rotates its own query, computes the local key and value when needed, and evaluates the attention for its position. The two head widths have specialized loops. All 35 layers reuse the rotary coefficients computed at the start of the pass. For the attention output, feed-forward activation and per-layer gate, the next projection reads the producer's rows directly from the alternating exchange buffers. Residual normalization reads those rows there too. At each stage a block leader publishes its block’s work using a device-scope acquire/release counter. All blocks wait for the generation to complete before consuming the next exchange half. The runner zeroes the counter for each cooperative launch.
 
 The first position is certain. The other two hold candidates from prior tokens, a corpus follower table and the saved third-slot policy. Only a verified candidate's KV entries can join the committed sequence. The numerical comparison uses the November 25 Metal outputs and records MLX agreement separately.
 
@@ -78,4 +78,36 @@ CUDA_VISIBLE_DEVICES=0 "$D/llama.cpp/build/bin/llama-server" \
   --cache-ram 0 --host 127.0.0.1 --port 17483
 # From a second shell with D and lane set as above
 python3 "$lane/compare.py" llama.cpp "$D" "$D/results-llama.jsonl"
+```
+
+
+## Verification
+
+The default build runs without timestamp instrumentation. To compare internal decode time with the two-request estimate, use a separate directory for the timing build. The timestamp covers the interval from the first pass that commits generated tokens to the last such pass. The token count excludes every output committed by the first pass.
+
+```sh
+mkdir -p "$D/timing"
+for f in model pack guess; do ln -sfn "$D/$f" "$D/timing/$f"; done
+nvcc -O3 -arch=sm_120 -DLIGHTNING_TIMESTAMPS -cubin "$lane/kernel.cu" -o "$D/timing/kernel.cubin"
+"$D/venv/bin/python" "$lane/check.py" "$D/timing" --device-timing
+git show 0112a53:cuda/gemma4-e2b/kernel.cu > "$D/reference-kernel.cu"
+nvcc -O3 -arch=sm_120 -cubin "$D/reference-kernel.cu" -o "$D/reference.cubin"
+"$D/venv/bin/python" "$lane/validate.py" "$D" --reference-cubin "$D/reference.cubin"
+compute-sanitizer --tool memcheck --error-exitcode 9 --kernel-name kns=lithos_forward \
+  "$D/venv/bin/python" "$lane/run.py" "$D" 2 0 262143 --count 1
+```
+
+The boundary sweep compares the new path with the original CUDA checkpoint, checks each output with guessing disabled, and verifies pass accounting. It includes one through 2,048 input positions, both sides of the 512-token attention window, small cooperative grids, token IDs at vocabulary limits, and rejected inputs.
+
+The extended comparison runs the three original sets, six held-out prompts, eight confirmation prompts, and four constructed context lengths. Decode throughput pools the durations within each set. The report script resamples whole prompts, keeping all repetitions paired.
+
+```sh
+gzip -dc "$lane/receipts/context-sweep.json.gz" > "$D/context-sweep.json"
+CUDA_VISIBLE_DEVICES=0 OMP_NUM_THREADS=4 "$D/vllm-env/bin/python" "$lane/compare.py" paired "$D" "$D/extended.jsonl" \
+  --rounds 5 --include-prompts "$lane/receipts/holdout.json" --include-prompts "$lane/receipts/confirmation.json" \
+  --include-prompts "$D/context-sweep.json"
+"$D/venv/bin/python" "$lane/summarize.py" "$D/extended.jsonl" --sets ref fresh fresh2
+CUDA_VISIBLE_DEVICES=0 OMP_NUM_THREADS=4 "$D/vllm-env/bin/python" "$lane/audit_logits.py" "$D" \
+  --include-prompts "$lane/receipts/holdout.json" --include-prompts "$lane/receipts/confirmation.json" \
+  --include-prompts "$D/context-sweep.json"
 ```

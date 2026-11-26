@@ -88,6 +88,13 @@ if __name__ == "__main__":
     parser.add_argument(
         "--prompts", type=Path, help="Use a JSON list of examples with prompt_ids."
     )
+    parser.add_argument(
+        "--include-prompts",
+        type=Path,
+        action="append",
+        default=[],
+        help="Append another JSON prompt set to the same engine session.",
+    )
     parser.add_argument("--rounds", type=int, default=3)
     args = parser.parse_args()
     if args.rounds < 1:
@@ -102,6 +109,7 @@ if __name__ == "__main__":
     ]
     if args.prompts:
         sets = [(args.prompts.stem, args.prompts)]
+    sets.extend((p.stem, p) for p in args.include_prompts)
     warmup = json.loads(sets[0][1].read_text())[0]["prompt_ids"]
     for runner in runners.values():
         timed(runner, warmup, 120)
