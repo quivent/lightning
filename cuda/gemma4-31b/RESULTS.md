@@ -157,3 +157,29 @@ Eight-prompt trials compared schedules in randomized order with resident weights
 On the four-slot assistant build, computing two output tiles per warp while preserving the K reduction order produced identical IDs on all eight tuning prompts. Applying it to the attention-output and MLP-down shapes gave 148.72 tok/s, applying it to all eligible shapes gave 149.51, and the original 168-block schedule gave 149.68. Running the same kernel with 144 and 170 blocks gave 149.04 and 149.46. These trials retained the 168-block schedule. [Paired trials](receipts/nvfp4-schedule-trials.jsonl.gz) · [Full-suite fused projection trial](receipts/nvfp4-fused-projections.jsonl.gz)
 
 An independent replay with guessing disabled in the rebuilt four-slot runner matched all 56 measured outputs. It also verified generation across the 1,024-token attention window and at the final position of the 2,048-token cache. All 36 output-length checks passed, including a one-token prompt and responses clipped after one through five tokens. Four sampled projection shapes agreed with independent NumPy block quantization and FP64 dot products across all four columns. [Target replay and KV boundaries](receipts/nvfp4-four-target-replay.jsonl.gz) · [Short output checks](receipts/nvfp4-output-tails.jsonl.gz) · [Independent projection checks](receipts/nvfp4-four-projections.jsonl)
+
+### Which work vLLM actually executes
+
+In four traced decode iterations with three proposals, vLLM dispatched **960 block-scaled target GEMMs**, **288 attention kernels**, and **240 KV cache write kernels**. Those attention calls account for 60 target layers and three passes through all four assistant layers per iteration. At two proposals the count was 272, precisely one fewer assistant pass per iteration. The KV write count stays at 60 per iteration because the assistant reads the target KV. The 31B target has zero KV-shared layers and the assistant has four. [Both traces, including every CUDA kernel name and duration](receipts/nvfp4-device-events.json.gz)
+
+The installed vLLM 0.34.0 GPU runner selects the verification positions before the target vocabulary projection. In speculative decode it selects one bonus position plus each proposed position. The assistant's `use_ordered_embeddings` is false in this checkpoint, which selects its dense vocabulary path. The comparison disabled prefix caching and used one active sequence. Prefill and decode have separate timing columns above.
+
+Across the four acceptance-counter prompts, Lightning's original four-slot kernel needed 152 additional target passes, compared with 146 verification rounds in vLLM. vLLM accepted 337 of 438 proposed tokens. Lightning's instrumented pass took 20.92 ms and vLLM's corresponding wall time was 15.99 ms per round. Its four target matrix projections summed to 10.71 ms per iteration, almost the same as with two proposals. Lightning's four projection phases took 15.55 ms per pass. This comparison motivated changing how Lightning supplies inputs to those operations. [Three-proposal counters and phase trace](receipts/nvfp4-three-decode-profile.json.gz)
+
+## Producer-scheduled NVFP4 on RTX 5090
+
+The score knows the producer, consumers and lifetime of each activation. The previous NVFP4 projection quantized its input independently in every resident block. With 168 blocks, one 16-value activation group could be converted 168 times for one projection, then converted again for another projection consuming the same normalized vector.
+
+- The resident grid now shares one packed vector for Q/K/V and one for gate/up. The score partitions the 16-value groups across blocks. Each group is prepared once.
+- Attention emits the output projection's FP4 values and block scales as it finishes each head. The gated MLP emits the down projection's packed input while its output tile is still on chip. The next projection consumes the published values after the score's existing grid synchronization.
+- With four linear verifier positions, a proposed token has exactly one possible KV address. Its block writes K and V there immediately. The verified sequence length controls visibility, and the next pass overwrites any rejected suffix. The three-slot branching schedule retains its separate candidate KV rows.
+
+In the eight-prompt screen, preparing inputs once for the entire grid reached 166.79 tok/s versus 150.65 for the original four-slot schedule. Direct KV placement alone reached 152.27 versus 149.85. Combining both reached 166.29 across all 56 prompts. Emitting packed data at both producers raised the final full-suite rate to 167.85. A two-stage asynchronous bulk-copy trial passed the independent projection checks but delivered 113.37 against 134.41 on the original three-slot schedule. [Controlled schedule trials](receipts/nvfp4-score-trials.jsonl.gz) · [Intermediate full-suite run](receipts/nvfp4-score-intermediate.jsonl.gz) · [Experiment sources](receipts/nvfp4-schedule-sources.tar.gz)
+
+| Proposal sources | Previous Lightning decode tok/s | Producer-scheduled decode tok/s | Full-turn tok/s | Target passes including prefill |
+|---|---:|---:|---:|---:|
+| Google assistant ×2 | 135.05 | 146.93 | 125.59 | 3,181 |
+| Google assistant ×2, then history | 140.66 | 160.20 | 140.22 | 2,771 |
+| Google assistant ×3 | 147.36 | 167.85 | 146.02 | 2,589 |
+
+Each schedule returned all 6,720 saved target-only IDs and exactly the same pass and acceptance counts per prompt as its previous implementation. With three assistant calls the scheduling change improved decode by 13.9%. The matched vLLM result was 195.32 decode tok/s. [Two-assistant timings](receipts/nvfp4-score-default.jsonl.gz) · [Two assistant plus history](receipts/nvfp4-score-history.jsonl.gz) · [Three-assistant timings](receipts/nvfp4-score-assistant.jsonl.gz) · [Projection checks against FP64](receipts/nvfp4-score-projections.jsonl.gz)

@@ -130,6 +130,7 @@ def bind_nvfp4(model, checkpoint):
     model.layout = cp.asarray(layout)
     model.globals = cp.asarray([0, 0, 0, 0, final], dtype=cp.uint64)
     model.pack = [embedding, cp.asarray(matrices.view(np.uint8)), small, small]
+    # The score shares four input groups. Older cubins use one input buffer per block.
     model.nv_inputs = cp.empty(
-        model.groups * model.slots * (21504 // 2 + 21504 // 16), cp.uint8
+        max(model.groups, 4) * model.slots * (21504 // 2 + 21504 // 16), cp.uint8
     )

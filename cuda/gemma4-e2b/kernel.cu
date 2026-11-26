@@ -357,7 +357,7 @@ extern "C" __global__ __launch_bounds__(1024) void lithos_forward(
                                uint out_offset = 0, bool mult = false, uint mirror = 0) {
                 auto *out = reinterpret_cast<float *>(ex + (meets & 1u) * kHalf) + out_offset;
                 nvfp4::project(matrices[layer * 17 + role], in, step, rows, cols, out, EXS, nv_inputs,
-                               nv_partial, mult, mirror);
+                               nv_partial, mult, mirror, role, matrices[layer * 17 + 11].input_global);
             };
             project(1, qd, kW, B + oH, kSlot);
             project(3, kv_heads * hw, kW, B + oH, kSlot, key_offset, false,
@@ -451,10 +451,21 @@ extern "C" __global__ __launch_bounds__(1024) void lithos_forward(
                             if (p != 0 || h % (kQH / kv_heads) != 0)
                                 continue;
 #endif
+#ifdef LIGHTNING_FOUR_SLOT
+                            // A linear proposal chain has one destination per position. Only the verified
+                            // prefix becomes visible. A later pass overwrites the rejected suffix.
+                            if (pos + slot < kMaxPos) {
+                                uint *dst = (value ? vplane : kplane) +
+                                    (layer * kMaxPos + pos + slot) * kCacheWidth + head_offset;
+                                dst[i] = __float_as_uint(a);
+                                dst[i + half] = __float_as_uint(b);
+                            }
+#else
                             float *saved =
                                 (value ? VS : KS) + (layer * kNS + slot) * kCacheWidth + head_offset;
                             saved[i] = a;
                             saved[i + half] = b;
+#endif
                         }
                     }
                 }
@@ -560,7 +571,12 @@ extern "C" __global__ __launch_bounds__(1024) void lithos_forward(
                             Lsum += redl[p * kSG + q];
                             sum += PART[q * kKW + dim];
                         }
+#ifdef LIGHTNING_GEMMA_NVFP4
+                        nvfp4::emit(sum / Lsum, matrices[layer * 17 + 6].input_global,
+                                    nvfp4::buffer(nv_inputs, nvfp4::attention_result), p, h * hw + dim);
+#else
                         PUT(p, h * hw + dim, sum / Lsum);
+#endif
                     }
                 };
                 if (hw == 256u)
@@ -896,6 +912,7 @@ extern "C" __global__ __launch_bounds__(1024) void lithos_forward(
             ctl[7] = ncs;
         }
         BAR;
+#ifndef LIGHTNING_FOUR_SLOT
         // a right guess: its K and V, kept aside, go into the cache at the position it stood for
         uint right = ctl[4];
         if (right != 0u && g == 0u)
@@ -915,6 +932,7 @@ extern "C" __global__ __launch_bounds__(1024) void lithos_forward(
                     }
                 }
             }
+#endif
 #ifdef LIGHTNING_GEMMA_ASSISTANT
 #include "../gemma4-31b/assistant_step.cuh"
 #endif

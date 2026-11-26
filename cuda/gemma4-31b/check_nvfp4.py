@@ -18,14 +18,19 @@ constexpr unsigned P=SLOTS, kW=5376, kSlot=27136;
 __device__ float gelu(float x) { return 0.5f*x*(1+tanhf(0.7978845608f*(x+0.044715f*x*x*x))); }
 #include "nvfp4.cuh"
 extern "C" __global__ void check(const nvfp4::Matrix *m, const float *x, unsigned n,
-                                 unsigned k, float *out, unsigned char *work) {
+                                 unsigned k, float *out, unsigned char *work, unsigned producer) {
   __shared__ float partial[32*16*P];
-  nvfp4::project(*m,x,k,n,k,out,n,work,partial);
+  if (producer) {
+    for (unsigned i=blockIdx.x*blockDim.x+threadIdx.x;i<P*k;i+=gridDim.x*blockDim.x)
+      nvfp4::emit(x[i],m->input_global,nvfp4::buffer(work,nvfp4::attention_result),i/k,i%k);
+    cooperative_groups::this_grid().sync();
+  }
+  nvfp4::project(*m,x,k,n,k,out,n,work,partial,false,0,producer ? 6 : 1,0);
 }
 """
 
 
-def check(model, kernel, slots):
+def check(model, kernel, slots, producer):
     with model.open("rb") as f:
         start = int.from_bytes(f.read(8), "little")
         header = json.loads(f.read(start))
@@ -102,7 +107,8 @@ def check(model, kernel, slots):
                 np.uint32(n),
                 np.uint32(k),
                 out,
-                cp.empty(2 * slots * (21504 // 2 + 21504 // 16), cp.uint8),
+                cp.empty(4 * slots * (21504 // 2 + 21504 // 16), cp.uint8),
+                np.uint32(producer),
             ),
         )
         error = np.abs(out.get() - ref)
@@ -115,6 +121,7 @@ def check(model, kernel, slots):
                     "columns": k,
                     "rows": n,
                     "slots": slots,
+                    "producer": producer,
                     "relative_l2": relative,
                     "max_abs": float(error.max()),
                 }
@@ -150,6 +157,8 @@ if __name__ == "__main__":
             ],
             check=True,
         )
-        check(
-            args.model, cp.RawModule(path=str(cubin)).get_function("check"), args.slots
-        )
+        kernel = cp.RawModule(
+            path=str(cubin), enable_cooperative_groups=True
+        ).get_function("check")
+        for producer in (False, True):
+            check(args.model, kernel, args.slots, producer)
