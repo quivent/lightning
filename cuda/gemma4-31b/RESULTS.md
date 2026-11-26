@@ -8,10 +8,26 @@ One dedicated RTX PRO 6000 Blackwell Max-Q ran each engine separately. Each engi
 |---|---:|---:|---:|
 | Lightning | 34.51 | 31.38 | 375.4 ms |
 | vLLM 0.34.0 | 19.00 | 18.99 | 57.4 ms |
+| llama.cpp BF16 | 19.10 | 18.91 | 114.6 ms |
 
 Lightning's pooled decode gain over stock vLLM was **81.6%**. It was faster on all 18 prompts, with gains of at least 50% on 14. Across matched round numbers, the throughput ratios were 1.69×, 1.86× and 1.90×. Resampling the 18 prompt blocks gives a 95% bootstrap interval of 1.64–2.04×. The engines ran sequentially in separate sessions. This interval measures variation across prompts and does not account for differences in GPU clocks between sessions.
 
 The independent eager FP32 check agreed with Lightning on all 2,160 next-token decisions across the 18 prompts. Guessing was enabled throughout the timed runs. Stock vLLM produced the same full 120-token sequence on nine of the 18 prompts. [Raw timings and output IDs](receipts/original.jsonl.gz) · [FP32 decisions by position](receipts/fp32.jsonl.gz)
+
+Lightning decoded 80.7% faster than llama.cpp across the original suite. Both produced the same complete sequence on 17 of the 18 prompts.
+
+## Additional prompts and context length
+
+Fourteen additional short prompts gave 39.73 decode tokens/s for Lightning, 18.35 for vLLM and 19.04 for llama.cpp in one round. Full-turn throughput was 33.93, 18.34 and 18.84 tokens/s respectively. The separate four-input sweep below used a repeated passage and generated 120 tokens per request. Long prompts expose the cost of evaluating known positions three at a time. [Additional timings and output IDs](receipts/additional.jsonl.gz)
+
+| Input tokens | Lightning first / full (s) | vLLM first / full (s) | llama.cpp first / full (s) |
+|---:|---:|---:|---:|
+| 128 | 2.054 / 4.140 | 0.082 / 6.982 | 0.150 / 6.391 |
+| 512 | 8.351 / 10.459 | 0.215 / 6.774 | 0.340 / 6.156 |
+| 1,024 | 17.118 / 20.621 | 0.361 / 6.549 | 0.635 / 6.246 |
+| 1,928 | 33.175 / 35.419 | 0.743 / 6.902 | 1.177 / 6.850 |
+
+Google's eager FP32 model matched all 4,320 Lightning decisions across the 36 distinct prompts. [FP32 decisions by position](receipts/fp32.jsonl.gz)
 
 ## What the three slots did
 
