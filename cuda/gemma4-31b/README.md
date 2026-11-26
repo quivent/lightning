@@ -78,3 +78,17 @@ nvcc -O3 -arch=sm_120 -DLIGHTNING_GEMMA_31B -DLIGHTNING_TIMESTAMPS -cubin "$Q/ke
 python "$L/time_commits.py" "$D" "$D/context-sweep.json" "$D/timing.cubin"
 CUDA_VISIBLE_DEVICES=0 OMP_NUM_THREADS=4 python "$Q/compare.py" vllm-ngram "$D" "$D/ngram.jsonl" --model 31b --rounds 1
 ```
+
+## Compare two Lightning kernels on one card
+
+The optional `LIGHTNING_SKIP_PROMPT_HEAD` build skips final normalization and vocabulary projection when every successor in the three-slot pass is supplied by the prompt. It resumes scoring on the pass that can produce the first generated token. Both builds use the same KV computation, follower policy and precision.
+
+```sh
+nvcc -O3 -arch=sm_120 -DLIGHTNING_GEMMA_31B -DLIGHTNING_SKIP_PROMPT_HEAD \
+  -cubin "$Q/kernel.cu" -o "$D/skip-prompt-head.cubin"
+python "$L/compare_kernels.py" "$D" "$D/skip-prompt-head.cubin" "$D/paired.jsonl"
+python "$L/compare_kernels.py" "$D" "$D/skip-prompt-head.cubin" "$D/context-paired.jsonl" \
+  --prompts "$D/context-sweep.json" --rounds 1
+```
+
+The runner loads the weights once and switches between the baseline and candidate kernels. It reverses their order across prompts and repetitions. Both the one-token and 120-token runs must match the recorded FP32 reference.

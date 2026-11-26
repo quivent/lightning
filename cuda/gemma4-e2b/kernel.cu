@@ -632,8 +632,14 @@ extern "C" __global__ __launch_bounds__(1024) void lithos_forward(
         }
 
         // ** Σ √ ⅟ *  · △ #   each slot's best row
-        size_to(B, oH, oX, w1 + glb[4], red, tid, lane, sg);
-        {
+#if defined(LIGHTNING_GEMMA_31B) && defined(LIGHTNING_SKIP_PROMPT_HEAD)
+        // The caller already supplied every successor until a slot reaches the last prompt token.
+        const bool need_logits = pos + P >= prompt_length;
+#else
+        constexpr bool need_logits = true;
+#endif
+        if (need_logits) {
+            size_to(B, oH, oX, w1 + glb[4], red, tid, lane, sg);
             float best[4] = {-INFINITY, -INFINITY, -INFINITY, -INFINITY};
             uint bi[4] = {0u, 0u, 0u, 0u};
             FOR_ROWS(r, kVocab) {
@@ -671,7 +677,7 @@ extern "C" __global__ __launch_bounds__(1024) void lithos_forward(
         // △ # ←  every bundle works out the same answers and the same next step for itself
         if (tid == 0) {
             uint ans[4] = {0u, 0u, 0u, 0u};
-            for (uint p = 0; p < P; p++) {
+            for (uint p = 0; need_logits && p < P; p++) {
                 float bv = __uint_as_float(ex[EBEST + p * (2u * G)]);
                 uint bb = ex[EBEST + p * (2u * G) + G];
                 for (uint i = 1; i < G; i++) {
