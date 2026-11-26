@@ -42,6 +42,8 @@ With native MTP, Lightning pooled **69.93 decode tok/s** against **58.04 for vLL
 
 The resident Qwen3.8-27B persistent kernel reached **42.08 decode tokens/s** against **26.16** for stock vLLM across 56 short prompts on a 400 W RTX PRO 6000 Server Edition. It matched **6,720/6,720** eager FP32 predictions. The lossless text pack occupies 37.60 GiB. [Implementation, reproduction and timings](cuda/qwen3.8-27b/README.md#resident-persistent-generation)
 
+The custom three-bit Qwen target occupies **10.57 GiB**. On one RTX 5090 it delivered **60.26 decode tok/s** with native MTP over 56 prompts. Independent Q3 replay matched every generated token. Against the original BF16 weights, sample WikiText perplexity increased from 10.34 to 12.13. [Three-bit implementation, throughput and quality](cuda/qwen3.8-27b/q3/README.md)
+
 ## Four-bit checkpoints
 
 The Qwen mixed-NVFP4 and Gemma GGUF Q4_0 paths each have a separate recipe covering weight formats, cache precision, greedy correctness and the same 56-prompt comparison. [Q4 port and benchmark recipe](cuda/quantized/README.md)

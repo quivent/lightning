@@ -29,3 +29,25 @@ cat "$Q/quality-inputs.jsonl" "$Q/q3-history.jsonl" > "$Q/quality-and-own.jsonl"
 python "$L/verify.py" "$SRC" "$Q/quality-inputs.jsonl" "$Q/bf16-quality.jsonl" --save-logits "$Q/reference-logits"
 python "$L/verify.py" "$SRC" "$Q/quality-and-own.jsonl" "$Q/q3-quality.jsonl" --q3-pack "$Q/q3-pack" --compare-logits "$Q/reference-logits"
 ```
+
+## Single-card generation
+
+On local RTX 5090 GPU 0, both Q3 kernels generated 120 tokens for each of the same 56 short prompts, one request at a time. Each mode ran one warm round. Pooled throughput divides 56 × 119 output intervals by the sum of the full-request times minus the sum of the matched one-token request times. The target and its FP32 arithmetic were identical across the two modes.
+
+| Guess source | Pooled decode tok/s | Slowest | Fastest | Requests over 40 tok/s |
+|---|---:|---:|---:|---:|
+| History and follower table | 37.06 | 30.23 | 64.30 | 12/56 |
+| Native two-token MTP | 60.26 | 47.21 | 72.72 | 56/56 |
+
+Native MTP improved pooled throughput by 62.6%. Both runs returned identical sequences across all 56 prompts. Comparing free-running greedy outputs to the original BF16 checkpoint, 49/56 first tokens and 1/56 full completions matched. The median common prefix was six generated tokens. The BF16 throughput benchmark used a different GPU. [History timings and IDs](../receipts/q3-history.jsonl.gz) · [Native MTP timings and IDs](../receipts/q3-mtp.jsonl.gz) · [Original BF16 IDs](../receipts/persistent.jsonl.gz)
+
+## Model quality
+
+Independent eager FP32 replay using the reconstructed Q3 weights agreed with every Q3 kernel decision on its own 56 generated trajectories, **6,720/6,720**. Eager replay of the BF16 checkpoint also reproduced all 6,720 original BF16 decisions on this RTX 5090. The quantization changed which token ranked first on 821 of those 6,720 BF16 prefixes.
+
+| Shared prefixes | Next-token top-1 agreement, BF16 and Q3 | Mean KL(BF16 ‖ Q3), nats/token | Increase in target-token NLL, nats/token |
+|---|---:|---:|---:|
+| BF16 greedy continuations | 5,899/6,720 (87.78%) | 0.1250 | 0.1131 |
+| WikiText-103 raw test sample | 2,067/2,609 (79.23%) | 0.1781 | 0.1595 |
+
+On the 16 sampled WikiText passages, observed next-token perplexity increased from **10.34 with BF16 to 12.13 with Q3**, a 17.3% increase. This estimate covers 2,609 natural-text next-token targets. Greedy agreement uses the same prefix for both models at each position. [Input IDs](../receipts/quality-inputs.jsonl.gz) · [BF16 reference](../receipts/bf16-quality.jsonl.gz) · [Q3 reference and probability comparisons](../receipts/q3-quality.jsonl.gz)

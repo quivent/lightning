@@ -65,3 +65,9 @@
 - Implemented resident Qwen generation with three input slots, packed FP32 projections, causal KV and indexed commits for recurrent state. Measured 42.08 decode tok/s over 56 prompts. The independent upstream FP32 decoder matched every generated token. [Qwen measurements](cuda/qwen3.8-27b/README.md#resident-persistent-generation)
 - Measured the stronger vLLM baselines with learned proposals. Gemma reached 46.76 tok/s with the same Google assistant, and Qwen reached 58.04 tok/s with native MTP. Audited the local Q4 artifacts and recorded separate precision, verification and comparison recipes for mixed NVFP4 Qwen and GGUF Q4_0 Gemma. [Q4 recipe](cuda/quantized/README.md)
 - Ran the resident Qwen native MTP path in forward and reverse prompt order on GPU 3 of the 400 W RTX PRO 6000 host. Across 112 requests Lightning pooled 69.93 tok/s and matched all 13,440 saved FP32 output decisions. [Native MTP comparison](cuda/qwen3.8-27b/README.md#native-mtp-in-the-persistent-kernel)
+
+## Qwen three-bit weights on one RTX 5090
+
+- Encoded the original Qwen BF16 text checkpoint on local GPU 0. The 10.57 GiB target pack uses 3.375 bits per matrix weight including the outlier and scale. Added direct three-bit projections and an independent Torch decoder. [Format and exact rebuild commands](cuda/qwen3.8-27b/q3/README.md)
+- Compared both guess sources on 56 prompts. History guesses pooled 37.06 decode tok/s and native MTP pooled 60.26. Every MTP request exceeded 47 tok/s and both runs produced the same 6,720 IDs. [Timings](cuda/qwen3.8-27b/q3/README.md#single-card-generation)
+- Verified 6,720/6,720 Q3 kernel decisions against eager FP32 using the reconstructed Q3 weights. Quantizing the model changed 821 top choices on 6,720 shared BF16 continuation prefixes. On 2,609 held-out WikiText targets, perplexity rose from 10.34 to 12.13. [Quality measurements](cuda/qwen3.8-27b/q3/README.md#model-quality)
