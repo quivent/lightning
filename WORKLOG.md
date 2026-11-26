@@ -43,3 +43,8 @@
 - Verified all 2,160 recorded decisions against Google's eager FP32 model. Audited every learned GGUF tensor against Google's checkpoint. All 30,697,345,340 values matched, including the 421 tensors that llama.cpp stores expanded to FP32. [31B results, code and receipts](cuda/gemma4-31b/RESULTS.md)
 
 - Completed the llama.cpp comparison at 19.10 decode tokens/s on the original suite. Fourteen additional short prompts gave 39.73 for Lightning, 18.35 for vLLM and 19.04 for llama.cpp. On the 1,928-token input, the first-token times were 33.175 s, 0.743 s and 1.177 s respectively. The independent FP32 check matched all 4,320 positions across all 36 prompts. [Complete timings and decisions](cuda/gemma4-31b/RESULTS.md)
+
+## 2026-11-26 · Qwen3.8-27B bring-up
+
+- Released the Gemma trial on GPU 3 of the second machine and loaded the pinned upstream Qwen3.8-27B BF16 checkpoint on that RTX PRO 6000 Blackwell Server Edition. Kept the first Max-Q card on Gemma.
+- Verified generation with a greedy arithmetic request. On 18 prompts, stock vLLM measured 26.91 decode tokens/s, 26.84 full-turn tokens/s and 48.4 ms mean time to first token. Reused the prompt wording and tokenized it with Qwen's tokenizer and chat template. [Configuration, architectural differences and raw timings](cuda/qwen3.8-27b/README.md)

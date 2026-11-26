@@ -1,0 +1,40 @@
+{
+  "checkpoint": "Qwen/Qwen3.8-27B",
+  "revision": "e13a4f0e35203116364e3b3f3f0c82f6ef1afd3c",
+  "layer_types": {
+    "linear_attention": 48,
+    "full_attention": 16
+  },
+  "hidden_size": 5120,
+  "indexed_tensors": 1199,
+  "components": {
+    "decoder": {
+      "BF16 tensors": 851,
+      "BF16 values": 26895998464
+    },
+    "model.visual": {
+      "BF16 tensors": 333,
+      "BF16 values": 460730096
+    },
+    "mtp.fc": {
+      "BF16 tensors": 1,
+      "BF16 values": 52428800
+    },
+    "mtp.layers": {
+      "BF16 tensors": 11,
+      "BF16 values": 372255232
+    },
+    "mtp.norm": {
+      "BF16 tensors": 1,
+      "BF16 values": 5120
+    },
+    "mtp.pre_fc_norm_embedding": {
+      "BF16 tensors": 1,
+      "BF16 values": 5120
+    },
+    "mtp.pre_fc_norm_hidden": {
+      "BF16 tensors": 1,
+      "BF16 values": 5120
+    }
+  }
+}

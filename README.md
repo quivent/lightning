@@ -29,3 +29,7 @@ The score describes both the operations and their schedule. This handwritten CUD
 We fed the recorded prefixes through Google’s checkpoint independently, using Hugging Face eager attention and FP32 arithmetic. **All 4,320 next-token argmax decisions matched Lightning**, covering all 120 positions on each of 36 prompts. Guessing on and off also agreed on all 36 trajectories. The original 2,160 output IDs matched the saved Metal runs. [FP32 verifier](cuda/gemma4-e2b/verify_fp32.py) · [Per-position decisions](cuda/gemma4-e2b/receipts/stream-fp32.jsonl.gz)
 
 The checks cover the 512-position window boundary, the full 2,048-position cache, small grids and vocabulary endpoints. An instrumented build measured the interval between output commits inside the kernel. On the original suite, it gave 397.11 tok/s versus 397.19 from subtracting a one-token run on the same device. The comparison report includes llama.cpp, vLLM with a two-token GPU n-gram proposer, the first disagreements between engines, and focused CUDA sanitizer checks. [Verification results](cuda/gemma4-e2b/RESULTS.md)
+
+## Qwen3.8-27B
+
+The upstream BF16 checkpoint reached **26.91 decode tokens/s** in stock vLLM on a 400 W RTX PRO 6000 Blackwell Server Edition. This is the starting baseline for the Qwen port. [Setup, decoder layout and timings](cuda/qwen3.8-27b/README.md)
