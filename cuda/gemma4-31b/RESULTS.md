@@ -204,7 +204,7 @@ The three-assistant residual-owner run also passed an independent single-positio
 
 ## Five verifier positions
 
-The same FP4 matrix instruction can score a fifth position from a fourth proposal. The first three proposals come from Google's assistant. The fourth can come from the history/follower lookup or another assistant call. To fit the extra position, the persistent block reuses shared memory across three disjoint operations: target projection reduction, candidate KV attention, and the assistant's attention scores.
+The same FP4 matrix instruction can score a fifth position from a fourth proposal. The first three proposals come from Google's assistant. The fourth can come from the history/follower lookup or another assistant call. To fit the extra position, the persistent block reuses shared memory across target projection reduction, candidate KV attention, and the assistant's attention scores, which execute in separate phases.
 
 | Lightning proposal sources | Decode tok/s | Full-turn tok/s | Mean first token (ms) | Target passes including prefill |
 |---|---:|---:|---:|---:|
@@ -213,3 +213,7 @@ The same FP4 matrix instruction can score a fifth position from a fourth proposa
 | Assistant ×4 | 194.72 | 173.78 | 79.40 | 2,231 |
 
 Both five-position schedules reproduced all 6,720 saved Lightning target-only IDs. At three learned proposals per engine, Lightning with an additional history candidate measured 192.10 decode tok/s against vLLM's 195.32, and 171.72 full-turn tok/s against 167.07. [History run](receipts/nvfp4-five-history.jsonl.gz) · [Four learned proposals](receipts/nvfp4-five-assistant.jsonl.gz) · [Projection checks](receipts/nvfp4-five-projections.jsonl.gz) · [Interleaved trials](receipts/nvfp4-depth-schedules.jsonl.gz)
+
+The four-assistant kernel independently replayed every saved continuation with guessing disabled. It also verified the sliding-window boundary with a 1,023-token prompt and four outputs and the cache limit with a 2,048-token prompt and one output. All token IDs and pass counts agreed. [Five-position replay](receipts/nvfp4-five-target-replay.jsonl.gz)
+
+At four Google assistant proposals per cycle, vLLM measured **213.59 decode tok/s**, **180.19 full-turn tok/s** and **108.84 ms** mean first-token time. It reproduced 56/56 complete sequences from its three-assistant run. Both engines used the same NVFP4 target and BF16 assistant. Across engines, 3/56 complete greedy sequences matched. [Matched four-assistant vLLM timings and token IDs](receipts/nvfp4-vllm-four.jsonl.gz)

@@ -93,4 +93,4 @@ Assigned each position's residual updates and normalization to one CUDA block, p
 
 ### Fifth verifier position
 
-Extended the linear chain to four proposed tokens with three or four Google assistant calls. All five primary and speculative positions fit in one FP4 target pass. With the fourth guess supplied by history Lightning reached 192.10 decode tok/s on the 56-prompt suite, with exactly the three learned calls used by the 195.32 tok/s vLLM baseline. A fourth learned proposal reached 194.72. [Timings, pass counts and reproduction](cuda/gemma4-31b/RESULTS.md#five-verifier-positions)
+Extended the linear chain to four proposed tokens with three or four Google assistant calls. All five primary and speculative positions fit in one FP4 target pass. With the fourth guess supplied by history Lightning reached 192.10 decode tok/s on the 56-prompt suite, with exactly the three learned calls used by the 195.32 tok/s vLLM baseline. With four learned proposals, Lightning reached 194.72 and vLLM reached 213.59. [Timings, pass counts and reproduction](cuda/gemma4-31b/RESULTS.md#five-verifier-positions)
