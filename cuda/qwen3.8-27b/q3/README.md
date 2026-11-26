@@ -51,3 +51,17 @@ Independent eager FP32 replay using the reconstructed Q3 weights agreed with eve
 | WikiText-103 raw test sample | 2,067/2,609 (79.23%) | 0.1781 | 0.1595 |
 
 On the 16 sampled WikiText passages, observed next-token perplexity increased from **10.34 with BF16 to 12.13 with Q3**, a 17.3% increase. This estimate covers 2,609 natural-text next-token targets. Greedy agreement uses the same prefix for both models at each position. [Input IDs](../receipts/quality-inputs.jsonl.gz) · [BF16 reference](../receipts/bf16-quality.jsonl.gz) · [Q3 reference and probability comparisons](../receipts/q3-quality.jsonl.gz)
+
+## Same-card vLLM comparison and Lightning profile
+
+On GPU 0 of the same RTX 5090 host, vLLM 0.34.0 delivered **147.79 decode tok/s** using the RadixArk mixed NVFP4/FP8 target with native two-token MTP. Lightning Q3 delivered **60.26**, giving vLLM 2.45 times the throughput on these different weight formats and execution paths. Both measured the same 56 prompt IDs, batch size one, 120 greedy output tokens and a warm engine. The vLLM run used FlashInfer B12x NVFP4 linear kernels, Triton attention, BF16 KV and CUDA graphs. Full-turn rates including prefill were 124.34 and 52.12 tok/s, respectively. [vLLM receipts](../receipts/5090-vllm-mixed-mtp.jsonl.gz) · [Checkpoint hashes](../receipts/5090-vllm-mixed-checkpoint.json)
+
+On Q3 prompt indices 0, 17, 35 and 55, the persistent kernel committed 476 additional tokens in 183 additional target passes. The GPU timer measured 39.64 ms per additional pass. Target attention input projections took 24.4% of decode time, attention output projections 5.9%, MLP gate/up 36.4%, MLP down 16.1%, the vocabulary head 3.4%, the assistant 10.7%, attention state and attention computation 2.2%, and remaining work 0.9%. Each interval includes its synchronization and adjacent preparation. This is a phase timing of Lightning. The two-engine comparison alone cannot separate arithmetic, memory access and differences in the precision or scheduling. [GPU timing samples](../receipts/q3-mtp-profile.json)
+
+```sh
+L=cuda/qwen3.8-27b
+python "$L/compare_mtp.py" "$Q" "$Q/vllm-mixed-mtp.jsonl" --mixed-nvfp4 "$MIXED_MODEL"
+python "$L/q3/profile/instrument.py" "$L" "$Q/profile.cu"
+nvcc -O3 -arch=sm_120 -shared -Xcompiler=-fPIC -DQWEN_THREE_BIT -DQWEN_NATIVE_MTP -I"$L" "$Q/profile.cu" -o "$Q/profile.so"
+python "$L/q3/profile/run.py" "$Q" "$Q/profile.so"
+```

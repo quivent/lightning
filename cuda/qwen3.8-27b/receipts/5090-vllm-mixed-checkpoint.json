@@ -1,0 +1,24 @@
+{
+  "repo": "RadixArk/Qwen3.8-27B-NVFP4",
+  "revision": "319f741cce68d7914884900c138a1fbb70a42f30",
+  "precision_contract": {
+    "fp8_attention_bases": 208,
+    "kv_cache": "FP8 metadata",
+    "mtp": "BF16 source-identical",
+    "nvfp4_bases": 193,
+    "nvfp4_group_size": 16,
+    "nvfp4_scope": "MLP and lm_head weights with dynamic NVFP4 activations",
+    "output_quant_algo": "MIXED_PRECISION",
+    "vision": "BF16 source-identical"
+  },
+  "source_checkpoint_revision": "e13a4f0e35203116364e3b3f3f0c82f6ef1afd3c",
+  "files": {
+    "config.json": "7ff41ec6f96ad50efea3c92751cd261b63839d39936eb6e6ffc9066db8672740",
+    "conversion-manifest.json": "c71e938cadabd25b2d6ec6b1bd15afecb618674cd8004cf1ecf04e28badbbf55",
+    "hf_quant_config.json": "0f39e8cd23abdfb79adc89ac1b19acad990aa6ac32973f9ab0a67d1e3449535c",
+    "model-00001-of-00003.safetensors": "fbcdb5ba1cdda462b5f38592d071e772c4d398afea61a0aa9188b32d1a239a79",
+    "model-00002-of-00003.safetensors": "db6146a5464fb0a891181b93c81593f0ca65c602eb14120a1c2b1b09bca11f85",
+    "model-00003-of-00003.safetensors": "d3cfb92742e30c8b46564665791dbe0a86ed64cfc02b1275081530793c0c9581",
+    "tokenizer.json": "0997f410c57a1f4e53b09e4be8f4a172d90edd9564368fb0847030937229b9f3"
+  }
+}

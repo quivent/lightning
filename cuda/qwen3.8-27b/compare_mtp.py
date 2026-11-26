@@ -1,4 +1,4 @@
-"""Measure stock vLLM with the checkpoint's native two-token MTP proposer on the same Qwen inputs."""
+"""Measure stock vLLM with native two-token MTP on the same Qwen inputs."""
 
 import argparse
 import json
@@ -12,10 +12,23 @@ def main():
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument("data", type=Path)
     p.add_argument("output", type=Path)
+    p.add_argument(
+        "--mixed-nvfp4", type=Path, help="Use the mixed NVFP4/FP8 checkpoint on SM120"
+    )
     args = p.parse_args()
     d = args.data.resolve()
+    options = {}
+    if args.mixed_nvfp4:
+        options.update(
+            kv_cache_dtype="bfloat16",
+            kv_cache_memory_bytes=3 * 1024**3,
+            attention_backend="TRITON_ATTN",
+            kernel_config={
+                "linear_backend_per_quant": {"nvfp4_w4a4": "flashinfer_b12x"}
+            },
+        )
     model = LLM(
-        model=str(d / "model"),
+        model=str(args.mixed_nvfp4.resolve() if args.mixed_nvfp4 else d / "model"),
         dtype="bfloat16",
         language_model_only=True,
         max_model_len=2048,
@@ -23,6 +36,7 @@ def main():
         enable_prefix_caching=False,
         gpu_memory_utilization=0.76,
         speculative_config={"method": "mtp", "num_speculative_tokens": 2},
+        **options,
     )
     rows = [
         json.loads(l)
@@ -58,6 +72,7 @@ def main():
                     {
                         "set": row["set"],
                         "prompt": row["prompt"],
+                        "prompt_ids": ids,
                         "tokens": tokens,
                         "first_s": ft,
                         "full_s": full,
