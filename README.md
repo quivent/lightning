@@ -1,6 +1,6 @@
 # Lightning
 
-Lightning runs Gemma 4 E2B and dense 31B text generation in one persistent CUDA kernel per request. Both use losslessly stored BF16 weights, FP32 computation and the Lithos score's three-slot guessing schedule.
+Lightning runs Gemma 4 E2B and dense 31B text generation in one persistent CUDA kernel per request. Both use losslessly stored BF16 weights, FP32 computation and a three-slot speculative guessing schedule.
 
 With Google's two-token assistant inside the same persistent launch, Gemma 4 31B pooled **51.96 decode tokens/s** on the 300 W Max-Q. All **112/112 short requests** cleared 40 across two rounds of 56 prompts. The slowest measured 40.03. All short and long outputs matched eager FP32. [Per-round results](cuda/gemma4-31b/RESULTS.md#two-learned-proposals-in-the-persistent-kernel)
 
@@ -24,7 +24,7 @@ Fourteen additional short prompts gave **404.91 versus 252.44 decode tokens/s**,
 
 ## How the score runs on CUDA
 
-The score describes both the operations and their schedule. This handwritten CUDA implementation follows the earlier Metal realization. The host binds the model and launches a cooperative grid once per turn. The grid carries the residuals, attention state and token history through all 35 layers and across generated tokens. [Lithos score](reference/gemma4-e2b/gemma4_e2b_persistent_kernel.ls) · [CUDA kernel](cuda/gemma4-e2b/kernel.cu)
+The score describes both the operations and their schedule. This handwritten CUDA implementation follows the earlier Metal realization. The host binds the model and launches a cooperative grid once per turn. The grid carries the residuals, attention state and token history through all 35 layers and across generated tokens. [CUDA kernel](cuda/gemma4-e2b/kernel.cu)
 
 1. **Get more positions from one weight read.** One slot holds the known token. Two slots try continuations from the prompt, prior text and counted follower tables. The third-slot policy chooses between an alternate next token and a continuation of the first guess. The kernel reads a packed weight once and applies it to all three positions. It commits a guessed slot and its cached keys and values only when the model verifies the token. On the original suite, 1,597 passes covered 2,557 positions, including known prompt positions.
 2. **Run independent attention jobs together.** Eight heads at each of three positions give 24 jobs. A block prepares the query, key and value it needs, then computes attention. The two head widths have specialized loops, and all layers reuse the rotary coefficients for that pass. This removed a grid-wide wait per layer and brought standalone decode to 354.20 tok/s.

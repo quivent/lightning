@@ -1,0 +1,7 @@
+Lightning CUDA Persistent Inference Kernels
+Copyright 2026 Joshua Kornreich
+
+This repository contains handwritten CUDA kernels, verification scripts, and
+benchmark receipts only. No model weights are distributed in this repository.
+Use of Google Gemma model weights remains subject to the Google Gemma Terms of
+Use. Use of Qwen model weights remains subject to their upstream licenses.
